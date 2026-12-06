@@ -149,7 +149,55 @@ def set_fen(fen: str = Form(...)):
         chess.Board(fen)
     except ValueError as e:
         raise HTTPException(400, f"Invalid FEN: {e}")
-    import chess as _c
     agent.CTX["fen"] = fen
+    agent.CTX["ply"] = None
+    agent.CTX["stack"] = []
+    return agent.game_snapshot()
+
+
+@app.get("/api/legal")
+def legal_moves(fen: str):
+    """Return legal moves for a FEN: {from: [to,...], check, turn}."""
+    try:
+        board = chess.Board(fen)
+    except ValueError as e:
+        raise HTTPException(400, f"Invalid FEN: {e}")
+    moves: dict[str, list[str]] = {}
+    for m in board.legal_moves:
+        moves.setdefault(chess.square_name(m.from_square),
+                         []).append(m.uci())
+    return {"moves": moves, "check": board.is_check(),
+            "turn": "w" if board.turn else "b"}
+
+
+@app.post("/api/move")
+def play_move(fen: str = Form(...), uci: str = Form(...)):
+    """Play a user move (UCI, e.g. e2e4 or e7e8q) on the given position."""
+    try:
+        board = chess.Board(fen)
+    except ValueError as e:
+        raise HTTPException(400, f"Invalid FEN: {e}")
+    try:
+        m = chess.Move.from_uci(uci)
+    except ValueError:
+        raise HTTPException(400, f"Bad UCI '{uci}'")
+    if m not in board.legal_moves:
+        raise HTTPException(400, f"'{uci}' is not legal here")
+    san = board.san(m)
+    agent.CTX["stack"].append(agent.CTX["fen"])
+    board.push(m)
+    agent.CTX["fen"] = board.fen()
+    agent.CTX["ply"] = None
+    status = ("checkmate" if board.is_checkmate() else
+              "stalemate" if board.is_stalemate() else
+              "check" if board.is_check() else "ok")
+    return {"fen": board.fen(), "san": san, "status": status}
+
+
+@app.post("/api/undo")
+def undo():
+    if not agent.CTX["stack"]:
+        raise HTTPException(400, "Nothing to undo")
+    agent.CTX["fen"] = agent.CTX["stack"].pop()
     agent.CTX["ply"] = None
     return agent.game_snapshot()

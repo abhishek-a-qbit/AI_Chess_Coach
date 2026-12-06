@@ -24,6 +24,10 @@
   .sq img.pc { width:44px; height:44px; pointer-events:none; display:block; }
   .sq.last-from::after, .sq.last-to::after { content:""; position:absolute; inset:0;
         background:rgba(255,220,0,.35); }
+  .sq.sel { outline:3px solid var(--accent); outline-offset:-3px; }
+  .sq.target::after { content:""; position:absolute; width:16px; height:16px;
+        border-radius:50%; background:rgba(0,0,0,.28); pointer-events:none; }
+  .sq.cap { cursor:pointer; }
   .coord { position:absolute; font-size:9px; font-family:monospace; opacity:.8; color:inherit; }
   .sq.light .coord { color:#b58863; } .sq.dark .coord { color:#f0d9b5; }
   .coord.rank { top:1px; left:3px; } .coord.file { bottom:1px; right:3px; }
@@ -81,8 +85,9 @@
       <button id="nextBtn">▶</button>
       <button id="toEnd">▶|</button>
       <button id="flipBtn">Flip</button>
+      <button id="undoBtn" title="Undo move">⟲</button>
     </div>
-    <div id="status">Start position — White to move</div>
+    <div id="status">Start position — White to move · click pieces to move</div>
     <div id="moves"><span class="num">Upload a PGN to browse moves, or ask the coach.</span></div>
   </div>
 
@@ -113,6 +118,8 @@ let boardFen = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1";
 let game = null;          // {sans:[], fens:[], headers:{}}
 let plyIdx = 0;           // index into game.fens; null-ish when no game
 let currentModel = "qwen2.5:3b";
+let currentGrid = null;   // parsed board for click handling
+let selSq = null, legalMap = null;
 
 const boardEl = document.getElementById("board");
 const chatEl = document.getElementById("chat");
@@ -141,11 +148,14 @@ function lastMoveUci() {
 
 function renderBoard(fen) {
   const grid = parseFen(fen);
+  currentGrid = grid;
   boardEl.innerHTML = "";
   for (let dr=0; dr<8; dr++) for (let dc=0; dc<8; dc++) {
     const ri = flipped ? 7-dr : dr, fi = flipped ? 7-dc : dc;
     const sq = document.createElement("div");
     sq.className = "sq " + (((ri+fi)%2===0) ? "light" : "dark");
+    const sqName = FILES[fi] + (8-ri);
+    sq.dataset.sq = sqName;
     const pc = grid[ri][fi];
     if (pc) {
       const img = document.createElement("img");
@@ -156,9 +166,62 @@ function renderBoard(fen) {
     }
     if (dc===0) { const c=document.createElement("span"); c.className="coord rank"; c.textContent=8-ri; sq.appendChild(c); }
     if (dr===7) { const c=document.createElement("span"); c.className="coord file"; c.textContent=FILES[fi]; sq.appendChild(c); }
+    if (selSq === sqName) sq.classList.add("sel");
+    if (legalMap && legalMap.moves[selSq]) {
+      const uci = legalMap.moves[selSq].find(u => u.slice(2,4) === sqName);
+      if (uci) sq.classList.add("target");
+    }
+    sq.addEventListener("click", () => onSquareClick(sqName));
     boardEl.appendChild(sq);
   }
 }
+
+// ---------- click-to-move ----------
+function turnColor() { return boardFen.split(" ")[1] === "w" ? "w" : "b"; }
+function pieceAt(name) {
+  const f = FILES.indexOf(name[0]), r = 8 - +name[1];
+  return currentGrid ? currentGrid[r][f] : null;
+}
+
+async function onSquareClick(name) {
+  const pc = pieceAt(name);
+  // clicking own piece (or empty with no selection) → select/deselect
+  if (!legalMap || (pc && pc.color === turnColor() && name !== selSq)) {
+    if (pc && pc.color === turnColor()) {
+      selSq = name;
+      legalMap = await (await fetch(`/api/legal?fen=${encodeURIComponent(boardFen)}`)).json();
+      renderBoard(boardFen);
+    } else {
+      selSq = null; legalMap = null; renderBoard(boardFen);
+    }
+    return;
+  }
+  if (!selSq) return;
+  const uci = (legalMap.moves[selSq] || []).find(u => u.slice(2,4) === name);
+  if (uci) { await doMove(uci); return; }
+  selSq = null; legalMap = null; renderBoard(boardFen);
+}
+
+async function doMove(uci) {
+  const fd = new FormData();
+  fd.append("fen", boardFen); fd.append("uci", uci);
+  const r = await fetch("/api/move", {method:"POST", body:fd});
+  const d = await r.json();
+  if (!r.ok) { document.getElementById("err").textContent = d.detail || "Move failed"; return; }
+  boardFen = d.fen;
+  selSq = null; legalMap = null;
+  renderBoard(boardFen); updateNav();
+  const extra = d.status === "ok" ? "" : ` (${d.status})`;
+  statusEl.textContent = `${d.san}${extra} — ${boardFen.split(" ")[1]==="w"?"White":"Black"} to move`;
+}
+
+document.getElementById("undoBtn").onclick = async () => {
+  const r = await fetch("/api/undo", {method:"POST"});
+  const d = await r.json();
+  if (!r.ok) { document.getElementById("err").textContent = d.detail || "Nothing to undo"; return; }
+  boardFen = d.fen; selSq = null; legalMap = null;
+  renderBoard(boardFen); updateNav();
+};
 
 function updateNav() {
   const has = !!game;

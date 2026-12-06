@@ -33,6 +33,7 @@ CTX: dict = {
     "fen": chess.STARTING_FEN,
     "game": None,   # {"sans": [...], "fens": [...], "headers": {...}}
     "ply": 0,       # index into game["fens"]; None when position set manually
+    "stack": [],    # fens for undo of manual/play_move pushes
 }
 
 
@@ -59,6 +60,7 @@ def load_pgn_text(pgn_text: str) -> dict:
     CTX["game"] = {"sans": sans, "fens": fens, "headers": headers}
     CTX["fen"] = fens[-1]
     CTX["ply"] = len(sans)
+    CTX["stack"] = []
     return CTX["game"]
 
 
@@ -120,6 +122,7 @@ def set_fen(fen: str) -> str:
         return f"Invalid FEN: {e}"
     CTX["fen"] = fen
     CTX["ply"] = None
+    CTX["stack"] = []
     return f"Position set. FEN: {fen}"
 
 
@@ -138,6 +141,7 @@ def goto_ply(ply: int) -> str:
     ply = max(0, min(int(ply), len(g["sans"])))
     CTX["fen"] = g["fens"][ply]
     CTX["ply"] = ply
+    CTX["stack"] = []
     if ply == 0:
         return "At the starting position."
     return (f"Now at ply {ply}: last move was {g['sans'][ply-1]}. "
@@ -222,12 +226,65 @@ def review_moves(first_move: int, last_move: int, movetime_ms: int = 400) -> str
 
 
 @tool
+def play_move(move: str) -> str:
+    """Play a move on the current board position.
+
+    Accepts SAN ("Nf3", "O-O", "exd5") or UCI ("g1f3"). The board updates
+    automatically for the user. Use this to demonstrate moves, try lines,
+    or walk through variations.
+    """
+    board = _current_board()
+    try:
+        m = board.parse_san(move)
+    except ValueError:
+        try:
+            m = chess.Move.from_uci(move.strip())
+        except ValueError:
+            return f"Cannot parse '{move}' as a move."
+        if m not in board.legal_moves:
+            return f"'{move}' (UCI) is not legal in this position."
+    san = board.san(m)
+    CTX["stack"].append(CTX["fen"])
+    board.push(m)
+    CTX["fen"] = board.fen()
+    CTX["ply"] = None
+    status = ""
+    if board.is_checkmate():
+        status = " Checkmate!"
+    elif board.is_stalemate():
+        status = " Stalemate."
+    elif board.is_check():
+        status = " (check)"
+    return f"Played {san}.{status} FEN: {CTX['fen']}"
+
+
+@tool
+def undo_move() -> str:
+    """Undo the last move played with play_move (or manually on the board)."""
+    if not CTX["stack"]:
+        return "Nothing to undo."
+    CTX["fen"] = CTX["stack"].pop()
+    CTX["ply"] = None
+    return f"Undone. FEN: {CTX['fen']}"
+
+
+@tool
 def show_board() -> str:
-    """Return an ASCII diagram of the current position."""
-    return str(_current_board())
+    """Return an ASCII diagram plus status of the current position."""
+    board = _current_board()
+    status = []
+    if board.is_checkmate():
+        status.append("CHECKMATE")
+    elif board.is_stalemate():
+        status.append("STALEMATE")
+    elif board.is_check():
+        status.append("check")
+    status.append(f"{ 'White' if board.turn else 'Black'} to move")
+    return str(board) + "\n" + " | ".join(status) + f"\nFEN: {board.fen()}"
 
 
-TOOLS = [analyze_position, load_pgn, set_fen, goto_ply, review_moves, show_board]
+TOOLS = [analyze_position, load_pgn, set_fen, goto_ply, review_moves,
+         play_move, undo_move, show_board]
 
 
 # ---------------------------------------------------------------- graph
@@ -270,6 +327,10 @@ Rules:
   tell the user it may take a moment, then summarize the biggest swings.
 - The board automatically follows your goto_ply/load_pgn/set_fen calls, so
   navigate as you explain — the user sees each position you mention.
+- You CAN move pieces: use play_move("Nf3") to demonstrate moves or explore
+  lines on the board (the user watches live), and undo_move() to take them
+  back. The user can also move pieces manually — if they set up a position,
+  it becomes the current board.
 - Only discuss moves that actually appear in the loaded game above (or in
   tool results). NEVER invent moves, variations, or games — if the user asks
   about moves not in the PGN, say so.
