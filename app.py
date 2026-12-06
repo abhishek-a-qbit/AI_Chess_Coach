@@ -63,12 +63,29 @@ async def chat_endpoint(body: ChatIn):
     if not body.message.strip():
         raise HTTPException(400, "Empty message")
     graph = agent.get_graph(body.model)
-    config = {"configurable": {"thread_id": agent.THREAD_ID}}
+    config = {"configurable": {"thread_id": agent.THREAD_ID},
+              "recursion_limit": 15}
+    user_text = body.message.strip()
 
     async def stream():
+        content = agent.route_hint(user_text)
+        rng = agent._range_match(user_text)
+        if rng:
+            # Run the engine review deterministically — small local models
+            # can't be trusted to pick the right tool. The LLM only summarizes.
+            yield _sse({"type": "tool", "name": "review_moves"})
+            try:
+                out = agent.review_moves.func(rng[0], rng[1], 400)
+            except Exception as e:
+                out = f"review_moves failed: {e}"
+            content = (f"[System directive: review_moves(first_move={rng[0]}, "
+                       f"last_move={rng[1]}) was ALREADY RUN for you. Output:\n"
+                       f"{out}\n\nNow summarize this for the user: the biggest "
+                       f"eval swings, which moves were mistakes/blunders, and "
+                       f"one lesson. Do NOT call tools or invent moves.]")
         try:
             async for ev in graph.astream_events(
-                    {"messages": [HumanMessage(content=body.message.strip())]},
+                    {"messages": [HumanMessage(content=content)]},
                     config=config, version="v2"):
                 kind = ev["event"]
                 if kind == "on_chat_model_stream":
@@ -77,6 +94,8 @@ async def chat_endpoint(body: ChatIn):
                         yield _sse({"type": "token", "text": text})
                 elif kind == "on_tool_start":
                     yield _sse({"type": "tool", "name": ev["name"]})
+                elif kind == "on_tool_end":
+                    yield _sse({"type": "state", **agent.game_snapshot()})
             yield _sse({"type": "done", **agent.game_snapshot()})
         except Exception as e:
             yield _sse({"type": "error",

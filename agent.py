@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import io
 import os
+import re
 from typing import Annotated, TypedDict
 
 import chess
@@ -144,12 +145,89 @@ def goto_ply(ply: int) -> str:
 
 
 @tool
+def review_moves(first_move: int, last_move: int, movetime_ms: int = 400) -> str:
+    """Review a range of full moves (White's move numbers) in the loaded game.
+
+    Runs Stockfish on every position in the range and reports the evaluation
+    swing after each move — this surfaces blunders, mistakes, and inaccuracies.
+    Example: review_moves(1, 15) reviews moves 1 through 15 for both sides.
+    """
+    import chess.engine
+    g = CTX["game"]
+    if not g:
+        return "No PGN game is loaded."
+    first = max(1, int(first_move))
+    last = min(int(last_move), (len(g["sans"]) + 1) // 2)
+    if first > last:
+        return f"Invalid range: game only has {(len(g['sans'])+1)//2} full moves."
+    if last - first > 30:
+        last = first + 30
+        note = " (range capped at 30 moves)"
+    else:
+        note = ""
+
+    # fens[i] = position before half-move i (0-based). Position before
+    # White's m-th move = fens[2*(m-1)]; after Black's m-th reply = fens[2m].
+    lo, hi = 2 * (first - 1), 2 * last
+    hi = min(hi, len(g["fens"]) - 1)
+
+    evals = {}
+    with chess.engine.SimpleEngine.popen_uci(STOCKFISH) as engine:
+        for i in range(lo, hi + 1):
+            info = engine.analyse(chess.Board(g["fens"][i]),
+                                  chess.engine.Limit(time=int(movetime_ms) / 1000))
+            s = info["score"].white()
+            if s.is_mate():
+                evals[i] = 10.0 if s.score() > 0 else -10.0
+            else:
+                evals[i] = (s.score() or 0) / 100.0
+
+    def cls(swing: float) -> str:
+        a = abs(swing)
+        if a >= 2.5:
+            return "BLUNDER"
+        if a >= 1.0:
+            return "mistake"
+        if a >= 0.4:
+            return "inaccuracy"
+        return "ok"
+
+    lines = [f"Review of moves {first}–{last} (eval in pawns, + favors White):", ""]
+    worst = []
+    for m in range(first, last + 1):
+        wp, bp = 2 * m - 2, 2 * m - 1   # fens idx: before W, after W/before B
+        we = evals.get(2 * m - 1, evals.get(wp))
+        be = evals.get(min(2 * m, hi))
+        w_san = g["sans"][wp] if wp < len(g["sans"]) else "—"
+        b_san = g["sans"][bp] if bp < len(g["sans"]) else "—"
+        w_swing = (evals.get(wp + 1, we) - evals[wp]) if wp in evals else 0.0
+        b_swing = (evals.get(bp + 1, be) - evals[bp]) if bp in evals and bp + 1 in evals else 0.0
+        w_cls, b_cls = cls(w_swing), cls(b_swing)
+        if abs(w_swing) >= 0.4:
+            worst.append((abs(w_swing), f"{m}. {w_san} {w_cls} ({w_swing:+.1f})"))
+        if abs(b_swing) >= 0.4:
+            worst.append((abs(b_swing), f"{m}...{b_san} {b_cls} ({b_swing:+.1f})"))
+        flag = "" if w_cls == b_cls == "ok" else f"  << W:{w_cls} B:{b_cls}"
+        lines.append(f"{m}. {w_san} {b_san}   eval {evals.get(min(2*m,hi),0):+.1f}{flag}")
+    lines.append("")
+    if worst:
+        worst.sort(reverse=True)
+        lines.append("Biggest swings:")
+        lines += [f"- {t}" for _, t in worst[:8]]
+    else:
+        lines.append("No significant eval swings in this range.")
+    if note:
+        lines.append(note)
+    return "\n".join(lines)
+
+
+@tool
 def show_board() -> str:
     """Return an ASCII diagram of the current position."""
     return str(_current_board())
 
 
-TOOLS = [analyze_position, load_pgn, set_fen, goto_ply, show_board]
+TOOLS = [analyze_position, load_pgn, set_fen, goto_ply, review_moves, show_board]
 
 
 # ---------------------------------------------------------------- graph
@@ -160,11 +238,16 @@ class CoachState(TypedDict):
 
 def _system_prompt() -> str:
     g = CTX["game"]
-    game_info = "none loaded"
     if g:
         h = g["headers"]
-        game_info = (f"{h.get('White','?')} vs {h.get('Black','?')}, "
-                     f"{len(g['sans'])} half-moves, viewing ply {CTX['ply']}")
+        movetext = " ".join(g["sans"])
+        if len(movetext) > 3000:
+            movetext = movetext[:3000] + " …"
+        game_info = (f"{h.get('White','?')} vs {h.get('Black','?')} "
+                     f"({h.get('Result','?')}), {len(g['sans'])} half-moves.\n"
+                     f"Moves: {movetext}\nViewing ply {CTX['ply']} of {len(g['fens'])-1}")
+    else:
+        game_info = "none loaded"
     return f"""You are a friendly chess coach chatting with a club-level player.
 Everything runs locally: you have tools to analyze positions with Stockfish
 and to navigate a loaded PGN game.
@@ -175,6 +258,21 @@ Current context:
 
 Rules:
 - Use analyze_position before explaining an evaluation or why a move is good/bad.
+- PHRASE → TOOL mapping (follow exactly):
+    "analyze/review/study moves A to B" or "first N moves" → review_moves(A, B)
+    "what's the best move" / "explain this position" → analyze_position
+    "go to/before move N" → goto_ply
+    "set this position" → set_fen
+  When the user names a move range, you MUST call review_moves — do not
+  substitute analyze_position or goto_ply.
+- review_moves(first, last) uses full-move numbers for BOTH sides (1-15 covers
+  White's 1st through 15th moves including Black's replies). It is slower —
+  tell the user it may take a moment, then summarize the biggest swings.
+- The board automatically follows your goto_ply/load_pgn/set_fen calls, so
+  navigate as you explain — the user sees each position you mention.
+- Only discuss moves that actually appear in the loaded game above (or in
+  tool results). NEVER invent moves, variations, or games — if the user asks
+  about moves not in the PGN, say so.
 - Explain using ONLY the tool results and the position. Never invent engine
   lines or evaluations.
 - If no game is loaded and the user asks about "the game", ask them to upload a PGN.
@@ -224,12 +322,55 @@ def get_graph(model: str):
     return graph
 
 
+_REVIEW_WORDS = re.compile(
+    r"analy|review|check|evaluat|mistake|blunder|inaccura|study|look\s+at|coach",
+    re.IGNORECASE)
+
+
+def _range_match(message: str):
+    """Return (first_move, last_move) if the message asks to review a range."""
+    if not _REVIEW_WORDS.search(message):
+        return None
+    g = CTX["game"]
+    total = (len(g["sans"]) + 1) // 2 if g else 0
+
+    def clamp(n):
+        return max(1, min(int(n), total)) if total else int(n)
+
+    m = re.search(r"\bfirst\s+(\d+)\s+moves?\b", message, re.I)
+    if m:
+        return 1, clamp(m.group(1))
+    m = re.search(r"\blast\s+(\d+)\s+moves?\b", message, re.I)
+    if m and total:
+        return max(1, total - int(m.group(1)) + 1), total
+    m = re.search(r"\bmoves?\s+(\d+)\s*(?:to|through|–|—|-)\s*(\d+)\b",
+                  message, re.I)
+    if m:
+        a, b = clamp(m.group(1)), clamp(m.group(2))
+        return (a, b) if a <= b else (b, a)
+    return None
+
+
+def route_hint(message: str) -> str:
+    """Prepend an explicit tool directive for move-range review requests."""
+    rng = _range_match(message)
+    if not rng:
+        return message
+    a, b = rng
+    hint = (f"[System directive: the user wants a move-range review. "
+            f"Call review_moves(first_move={a}, last_move={b}) NOW, then "
+            f"summarize ONLY its output — do not analyze_position or invent "
+            f"moves.]")
+    return hint + " " + message
+
+
 def chat(model: str, message: str) -> tuple[str, dict]:
     """Send a user message through the graph; return (reply, board snapshot)."""
     graph = get_graph(model)
     result = graph.invoke(
-        {"messages": [HumanMessage(content=message)]},
-        config={"configurable": {"thread_id": THREAD_ID}},
+        {"messages": [HumanMessage(content=route_hint(message))]},
+        config={"configurable": {"thread_id": THREAD_ID},
+                "recursion_limit": 15},
     )
     last = result["messages"][-1]
     reply = last.content if isinstance(last.content, str) else str(last.content)

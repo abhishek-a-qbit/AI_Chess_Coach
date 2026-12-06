@@ -100,6 +100,7 @@
       <input id="msgInput" placeholder="Ask about the position, paste a FEN, or describe a position…" autocomplete="off">
       <label id="attachBtn">📎 PGN<input type="file" id="pgnFile" accept=".pgn,.txt"></label>
       <button id="sendBtn">Send</button>
+      <button id="stopBtn" style="display:none;background:#a33">■ Stop</button>
     </div>
   </div>
 </main>
@@ -218,11 +219,17 @@ function addMsg(role, text, isHtml) {
   return d;
 }
 
+let currentAbort = null;
+
 function setBusy(b) {
   document.getElementById("thinking").style.display = b ? "block" : "none";
   document.getElementById("sendBtn").disabled = b;
   document.getElementById("msgInput").disabled = b;
+  document.getElementById("stopBtn").style.display = b ? "inline-block" : "none";
 }
+document.getElementById("stopBtn").onclick = () => {
+  if (currentAbort) currentAbort.abort();
+};
 
 async function send(text) {
   text = (text || document.getElementById("msgInput").value).trim();
@@ -232,10 +239,12 @@ async function send(text) {
   setBusy(true); document.getElementById("err").textContent = "";
   const bubble = addMsg("assistant", "");
   const thinkEl = document.getElementById("thinking");
+  currentAbort = new AbortController();
   try {
     const r = await fetch("/api/chat", {
       method:"POST", headers:{"Content-Type":"application/json"},
-      body: JSON.stringify({message:text, model:currentModel})
+      body: JSON.stringify({message:text, model:currentModel}),
+      signal: currentAbort.signal
     });
     if (!r.ok) {
       const d = await r.json().catch(() => ({}));
@@ -260,6 +269,8 @@ async function send(text) {
             chatEl.scrollTop = chatEl.scrollHeight;
           } else if (ev.type === "tool") {
             thinkEl.textContent = `Using tool: ${ev.name}…`;
+          } else if (ev.type === "state") {
+            applySnap(ev);   // board follows the coach's navigation live
           } else if (ev.type === "done") {
             applySnap(ev);
           } else if (ev.type === "error") {
@@ -270,10 +281,15 @@ async function send(text) {
     }
     if (!bubble.textContent.trim()) bubble.textContent = "(no response)";
   } catch(e) {
-    bubble.textContent += (bubble.textContent ? "\n" : "") + "[error: " + e.message + "]";
-    document.getElementById("err").textContent = "Error: " + e.message;
+    if (e.name === "AbortError") {
+      bubble.textContent += (bubble.textContent ? "\n" : "") + "■ stopped";
+    } else {
+      bubble.textContent += (bubble.textContent ? "\n" : "") + "[error: " + e.message + "]";
+      document.getElementById("err").textContent = "Error: " + e.message;
+    }
   } finally {
     thinkEl.textContent = "Coach is thinking… (local model, may take a bit)";
+    currentAbort = null;
     setBusy(false);
   }
 }
