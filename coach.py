@@ -22,9 +22,10 @@ import urllib.request
 
 import chess
 import chess.engine
+import chess.pgn
 
 OLLAMA_URL = "http://localhost:11434/api/generate"
-DEFAULT_MODEL = os.environ.get("COACH_MODEL", "qwen2.5:3b")
+DEFAULT_MODEL = os.environ.get("COACH_MODEL", "qwen3:14b")
 PIECE_NAMES = {chess.PAWN: "pawn", chess.KNIGHT: "knight", chess.BISHOP: "bishop",
                chess.ROOK: "rook", chess.QUEEN: "queen"}
 VALUES = {chess.PAWN: 1, chess.KNIGHT: 3, chess.BISHOP: 3, chess.ROOK: 5, chess.QUEEN: 9}

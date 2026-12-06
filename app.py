@@ -194,6 +194,25 @@ def play_move(fen: str = Form(...), uci: str = Form(...)):
     return {"fen": board.fen(), "san": san, "status": status}
 
 
+@app.get("/api/eval")
+def eval_position(fen: str, movetime: int = 250):
+    """Quick engine eval for the eval bar. Returns centipawns (white POV) or mate."""
+    import chess.engine
+    try:
+        board = chess.Board(fen)
+    except ValueError as e:
+        raise HTTPException(400, f"Invalid FEN: {e}")
+    if not os.environ.get("STOCKFISH_PATH"):
+        raise HTTPException(400, "STOCKFISH_PATH is not set")
+    with chess.engine.SimpleEngine.popen_uci(os.environ["STOCKFISH_PATH"]) as engine:
+        info = engine.analyse(board, chess.engine.Limit(time=movetime / 1000))
+    s = info["score"].white()
+    mate = s.mate()
+    if mate is not None:
+        return {"cp": None, "mate": mate}
+    return {"cp": s.score() or 0, "mate": None}
+
+
 @app.post("/api/undo")
 def undo():
     if not agent.CTX["stack"]:

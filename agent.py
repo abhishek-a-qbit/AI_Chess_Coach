@@ -8,8 +8,10 @@ fixed thread id). Board/game context lives in CTX and is shared with the web UI.
 from __future__ import annotations
 
 import io
+import json
 import os
 import re
+import uuid
 from typing import Annotated, TypedDict
 
 import chess
@@ -283,8 +285,7 @@ def show_board() -> str:
     return str(board) + "\n" + " | ".join(status) + f"\nFEN: {board.fen()}"
 
 
-TOOLS = [analyze_position, load_pgn, set_fen, goto_ply, review_moves,
-         play_move, undo_move, show_board]
+TOOLS = [analyze_position, load_pgn, goto_ply, review_moves, show_board]
 
 
 # ---------------------------------------------------------------- graph
@@ -327,16 +328,17 @@ Rules:
   tell the user it may take a moment, then summarize the biggest swings.
 - The board automatically follows your goto_ply/load_pgn/set_fen calls, so
   navigate as you explain — the user sees each position you mention.
-- You CAN move pieces: use play_move("Nf3") to demonstrate moves or explore
-  lines on the board (the user watches live), and undo_move() to take them
-  back. The user can also move pieces manually — if they set up a position,
-  it becomes the current board.
+- You CANNOT move pieces — the user moves them manually. Your board tools are
+  read/navigate only: goto_ply jumps through the loaded game, show_board
+  displays the position. Explain moves in words; do not claim to play them.
 - Only discuss moves that actually appear in the loaded game above (or in
   tool results). NEVER invent moves, variations, or games — if the user asks
   about moves not in the PGN, say so.
 - Explain using ONLY the tool results and the position. Never invent engine
   lines or evaluations.
 - If no game is loaded and the user asks about "the game", ask them to upload a PGN.
+- NEVER write tool calls, JSON, or code in your reply text — invoke tools
+  silently through the tool mechanism only.
 - Keep replies conversational and under ~200 words unless asked for depth.
 - When the user uploads a PGN via the UI, it is auto-loaded; use goto_ply to
   revisit positions and analyze_position to explain them.
@@ -346,6 +348,31 @@ Rules:
 def _should_continue(state: CoachState) -> str:
     last = state["messages"][-1]
     return "tools" if isinstance(last, AIMessage) and last.tool_calls else END
+
+
+def _extract_tool_call(text: str):
+    """Find a leaked {"name": ..., "arguments": {...}} JSON object in text.
+
+    Small models sometimes emit tool calls as plain content instead of
+    structured tool_calls. Returns (obj, start, end) or None.
+    """
+    if not text:
+        return None
+    dec = json.JSONDecoder()
+    idx = text.find('"name"')
+    while idx != -1:
+        start = text.rfind("{", 0, idx)
+        if start == -1:
+            break
+        try:
+            obj, end = dec.raw_decode(text[start:])
+        except json.JSONDecodeError:
+            idx = text.find('"name"', idx + 1)
+            continue
+        if isinstance(obj, dict) and "name" in obj and "arguments" in obj:
+            return obj, start, start + end
+        idx = text.find('"name"', idx + 1)
+    return None
 
 
 _ACTIVE_LLM = None
@@ -358,6 +385,22 @@ async def _agent_node(state: CoachState) -> dict:
         result = chunk if result is None else result + chunk
     if result is None:
         result = AIMessage(content="")
+    if not result.tool_calls:
+        leaked = _extract_tool_call(result.content)
+        if leaked:
+            obj, s, e = leaked
+            args = obj.get("arguments", {})
+            if isinstance(args, str):
+                try:
+                    args = json.loads(args)
+                except json.JSONDecodeError:
+                    args = {}
+            cleaned = (result.content[:s] + result.content[e:]).strip()
+            result = AIMessage(
+                content=cleaned,
+                tool_calls=[{"name": obj["name"], "args": args,
+                             "id": f"call_{uuid.uuid4().hex[:8]}",
+                             "type": "tool_call"}])
     return {"messages": [result]}
 
 

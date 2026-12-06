@@ -41,10 +41,10 @@ $env:STOCKFISH_PATH = "C:\path\to\stockfish.exe"
 ```powershell
 winget install -e --id Ollama.Ollama
 # launch the Ollama app (or run: & "$env:LOCALAPPDATA\Programs\Ollama\ollama.exe" serve)
-ollama pull qwen2.5:3b
+ollama pull qwen3:14b
 ```
 
-Use a different model with `--model` or the `COACH_MODEL` env var. A 3B model needs ~2-3 GB RAM; 7B models (~5 GB at Q4) explain better if you have the RAM. Skip the LLM entirely with `--no-llm`.
+Use a different model with `--model` or the `COACH_MODEL` env var. qwen3:14b needs ~9 GB RAM; smaller models like `qwen3:8b` (~5 GB) run faster if you're RAM-constrained. Skip the LLM entirely with `--no-llm`.
 
 ## Web UI
 
@@ -87,7 +87,7 @@ python coach.py --interactive
 
 ## Next steps (optional)
 
-- **Better model:** `ollama pull qwen2.5:7b` or a Mistral/Qwen Apache-2.0 model for stronger explanations.
+- **Better model:** `ollama pull qwen3:32b` (needs ~20 GB RAM) or a Llama/Mistral Apache-2.0 model for stronger explanations.
 - **Deeper facts:** add pin/skewer detection, piece activity, passed pawns in `gather_facts()`.
 - **Web UI:** wrap `analyze()` in a small Flask/FastAPI server and render the board with chessboard.js.
 - **Post-game mode:** iterate all moves of a PGN and flag the biggest evaluation swings as "blunders to review".

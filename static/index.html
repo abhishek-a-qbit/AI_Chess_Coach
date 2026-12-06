@@ -6,22 +6,32 @@
 <style>
   :root { --light:#f0d9b5; --dark:#b58863; --accent:#4a9eff; }
   * { box-sizing: border-box; }
-  body { font-family: system-ui, sans-serif; margin: 0; background:#1e1e1e; color:#ddd; height:100vh; display:flex; flex-direction:column; }
+  body { font-family: system-ui, sans-serif; margin: 0; background:#1e1e1e; color:#ddd;
+         height:100vh; display:flex; flex-direction:column; overflow:hidden; }
   header { padding: 10px 20px; background:#2a2a2a; border-bottom:1px solid #444;
            display:flex; align-items:center; gap:14px; }
   header h1 { margin:0; font-size:1.1rem; flex:1; }
   select, button.small { background:#1a1a1a; color:#ddd; border:1px solid #555;
            border-radius:6px; padding:6px 10px; font-size:.85rem; }
-  main { display:flex; gap:20px; padding:20px; flex:1; min-height:0; flex-wrap:wrap; }
+  main { display:flex; gap:20px; padding:20px; flex:1; min-height:0; flex-wrap:wrap; overflow:hidden; }
 
   /* left: board + moves */
-  #left { width:400px; flex-shrink:0; display:flex; flex-direction:column; gap:12px; }
-  #board { display:grid; grid-template-columns:repeat(8,48px); grid-template-rows:repeat(8,48px);
+  #left { width:490px; flex-shrink:0; display:flex; flex-direction:column; gap:12px;
+          min-height:0; max-height:100%; overflow-y:auto; }
+  #boardrow { display:flex; gap:6px; align-items:stretch; }
+  #evalbar { width:22px; border:2px solid #555; border-radius:4px; position:relative;
+             overflow:hidden; background:#222; flex-shrink:0; }
+  #evalfill { position:absolute; bottom:0; left:0; right:0; background:#f8f8f8;
+              transition:height .3s ease; }
+  #evaltext { position:absolute; bottom:4px; left:0; right:0; text-align:center;
+              font-size:10px; font-weight:700; color:#222; pointer-events:none; }
+  #evalbar.mate #evaltext { color:#fff; text-shadow:0 0 2px #000; }
+  #board { display:grid; grid-template-columns:repeat(8,56px); grid-template-rows:repeat(8,56px);
            border:3px solid #555; border-radius:4px; user-select:none; width:max-content; }
-  .sq { width:48px; height:48px; display:flex; align-items:center; justify-content:center;
+  .sq { width:56px; height:56px; display:flex; align-items:center; justify-content:center;
         position:relative; }
   .sq.light { background:var(--light); } .sq.dark { background:var(--dark); }
-  .sq img.pc { width:44px; height:44px; pointer-events:none; display:block; }
+  .sq img.pc { width:52px; height:52px; pointer-events:none; display:block; }
   .sq.last-from::after, .sq.last-to::after { content:""; position:absolute; inset:0;
         background:rgba(255,220,0,.35); }
   .sq.sel { outline:3px solid var(--accent); outline-offset:-3px; }
@@ -36,7 +46,7 @@
            border-radius:6px; padding:7px 4px; cursor:pointer; font-size:.9rem; }
   #controls button:disabled { opacity:.35; cursor:default; }
   #moves { background:#2a2a2a; border:1px solid #444; border-radius:8px; padding:10px;
-           max-height:180px; overflow-y:auto; font-family:monospace; font-size:.85rem; }
+           flex:1; min-height:60px; overflow-y:auto; font-family:monospace; font-size:.85rem; }
   #moves .mv { cursor:pointer; padding:1px 4px; border-radius:3px; display:inline-block; }
   #moves .mv:hover { background:#555; }
   #moves .mv.cur { background:var(--accent); color:#fff; }
@@ -44,9 +54,10 @@
   #status { font-size:.8rem; color:#999; min-height:1em; }
 
   /* right: chat */
-  #chatcol { flex:1; min-width:340px; display:flex; flex-direction:column; min-height:0; }
-  #chat { flex:1; overflow-y:auto; display:flex; flex-direction:column; gap:10px;
-          padding:4px 2px; }
+  #chatcol { flex:1 1 0; min-width:340px; height:100%; max-height:100%;
+             display:flex; flex-direction:column; min-height:0; overflow:hidden; }
+  #chat { flex:1; min-height:0; overflow-y:auto; display:flex; flex-direction:column;
+          gap:10px; padding:4px 2px; }
   .msg { max-width:85%; padding:10px 14px; border-radius:12px; font-size:.92rem;
          line-height:1.5; white-space:pre-wrap; word-break:break-word; }
   .msg.user { align-self:flex-end; background:#2f5d9e; color:#fff; border-bottom-right-radius:4px; }
@@ -74,11 +85,15 @@
 <header>
   <h1>♞ Chess Coach</h1>
   <select id="model"></select>
+  <button class="small" id="voiceBtn" title="Toggle voice">🔊</button>
   <button class="small" id="resetBtn">New chat</button>
 </header>
 <main>
   <div id="left">
-    <div id="board"></div>
+    <div id="boardrow">
+      <div id="evalbar"><div id="evalfill"></div><div id="evaltext">–</div></div>
+      <div id="board"></div>
+    </div>
     <div id="controls">
       <button id="toStart">|◀</button>
       <button id="prevBtn">◀</button>
@@ -117,7 +132,7 @@ let flipped = false;
 let boardFen = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1";
 let game = null;          // {sans:[], fens:[], headers:{}}
 let plyIdx = 0;           // index into game.fens; null-ish when no game
-let currentModel = "qwen2.5:3b";
+let currentModel = "qwen3:14b";
 let currentGrid = null;   // parsed board for click handling
 let selSq = null, legalMap = null;
 
@@ -174,6 +189,39 @@ function renderBoard(fen) {
     sq.addEventListener("click", () => onSquareClick(sqName));
     boardEl.appendChild(sq);
   }
+  refreshEval();
+}
+
+// ---------- eval bar ----------
+let lastEvalFen = null, evalTimer = null;
+function refreshEval() {
+  if (boardFen === lastEvalFen) return;
+  lastEvalFen = boardFen;
+  clearTimeout(evalTimer);
+  evalTimer = setTimeout(async () => {
+    try {
+      const d = await (await fetch(`/api/eval?fen=${encodeURIComponent(boardFen)}&movetime=250`)).json();
+      renderEval(d);
+    } catch { /* keep last eval */ }
+  }, 350);
+}
+function renderEval(d) {
+  const bar = document.getElementById("evalbar");
+  const fill = document.getElementById("evalfill");
+  const txt = document.getElementById("evaltext");
+  let share, label, mate = false;
+  if (d.mate != null) {
+    share = d.mate > 0 ? 0.98 : 0.02;
+    label = "M" + Math.abs(d.mate); mate = true;
+  } else {
+    const pawns = d.cp / 100;
+    share = 0.5 + 0.5 * Math.tanh(pawns / 1.5);
+    share = Math.min(0.98, Math.max(0.02, share));
+    label = (pawns >= 0 ? "+" : "") + pawns.toFixed(1);
+  }
+  fill.style.height = (share * 100) + "%";
+  txt.textContent = label;
+  bar.classList.toggle("mate", mate);
 }
 
 // ---------- click-to-move ----------
@@ -257,6 +305,8 @@ function renderMoves() {
     s.onclick = () => gotoPly(i+1);
     movesEl.appendChild(s);
   }
+  const cur = movesEl.querySelector(".mv.cur");
+  if (cur) cur.scrollIntoView({block:"nearest"});
 }
 
 function gotoPly(n) {
@@ -343,6 +393,12 @@ async function send(text) {
       }
     }
     if (!bubble.textContent.trim()) bubble.textContent = "(no response)";
+    // strip degenerate fenced-json blocks the small model sometimes emits
+    bubble.textContent = bubble.textContent
+      .replace(/```json[\s\S]*?```/g, "")
+      .replace(/```[\s\S]*?```/g, "")
+      .trim() || bubble.textContent;
+    speak(bubble.textContent);
   } catch(e) {
     if (e.name === "AbortError") {
       bubble.textContent += (bubble.textContent ? "\n" : "") + "■ stopped";
@@ -393,6 +449,33 @@ document.getElementById("pgnFile").addEventListener("change", async e => {
   } catch(err) { document.getElementById("err").textContent = "Upload failed: " + err.message; }
   e.target.value = "";
 });
+
+// ---------- voice ----------
+let voiceOn = localStorage.getItem("coachVoice") !== "off";
+const voiceBtn = document.getElementById("voiceBtn");
+function paintVoice() { voiceBtn.textContent = voiceOn ? "🔊" : "🔇"; voiceBtn.style.opacity = voiceOn ? "1" : ".5"; }
+voiceBtn.onclick = () => { voiceOn = !voiceOn; localStorage.setItem("coachVoice", voiceOn ? "on" : "off"); paintVoice(); if (!voiceOn) speechSynthesis.cancel(); };
+paintVoice();
+function speak(text) {
+  if (!voiceOn || !text.trim()) return;
+  const clean = text.replace(/[*_`#>\[\]]/g, " ").replace(/\s+/g, " ").slice(0, 3500);
+  try {
+    speechSynthesis.cancel();
+    speechSynthesis.resume();  // Chrome can leave it paused
+    const chunks = clean.match(/[^.!?]+[.!?]+["')\]]*\s*|[^.!?]+$/g) || [clean];
+    let i = 0;
+    const next = () => {
+      if (i >= chunks.length || !voiceOn) return;
+      const u = new SpeechSynthesisUtterance(chunks[i++].trim());
+      u.rate = 1.0;
+      u.onend = next;
+      speechSynthesis.speak(u);
+    };
+    next();
+  } catch (e) { console.warn("tts failed:", e); }
+}
+speechSynthesis.getVoices();  // warm up async voice list
+document.addEventListener("click", () => speechSynthesis.getVoices(), {once:true});
 
 // ---------- model + reset ----------
 fetch("/api/models").then(r=>r.json()).then(d => {
