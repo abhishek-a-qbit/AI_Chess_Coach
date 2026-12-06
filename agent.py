@@ -192,9 +192,14 @@ def _should_continue(state: CoachState) -> str:
 _ACTIVE_LLM = None
 
 
-def _agent_node(state: CoachState) -> dict:
+async def _agent_node(state: CoachState) -> dict:
     msgs = [SystemMessage(_system_prompt())] + state["messages"]
-    return {"messages": [_ACTIVE_LLM.invoke(msgs)]}
+    result = None
+    async for chunk in _ACTIVE_LLM.astream(msgs):
+        result = chunk if result is None else result + chunk
+    if result is None:
+        result = AIMessage(content="")
+    return {"messages": [result]}
 
 
 _graphs: dict[str, tuple] = {}
