@@ -1,0 +1,245 @@
+"""Chess coach: Stockfish analysis + local LLM explanation.
+
+Usage:
+    python coach.py --pgn game.pgn            # analyze last position of a PGN
+    python coach.py --fen "<fen>"             # analyze a FEN
+    python coach.py --pgn game.pgn --move 20  # analyze the position before move 20
+    python coach.py --interactive             # paste FEN/PGN at the prompt
+
+Requires:
+    pip install python-chess
+    Stockfish binary (path via --stockfish or STOCKFISH_PATH env var)
+    Ollama running with a model pulled (default: qwen2.5:3b)
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import sys
+import urllib.request
+
+import chess
+import chess.engine
+
+OLLAMA_URL = "http://localhost:11434/api/generate"
+DEFAULT_MODEL = os.environ.get("COACH_MODEL", "qwen2.5:3b")
+PIECE_NAMES = {chess.PAWN: "pawn", chess.KNIGHT: "knight", chess.BISHOP: "bishop",
+               chess.ROOK: "rook", chess.QUEEN: "queen"}
+VALUES = {chess.PAWN: 1, chess.KNIGHT: 3, chess.BISHOP: 3, chess.ROOK: 5, chess.QUEEN: 9}
+
+
+def parse_pgn_position(pgn_path: str, move_no: int | None):
+    """Return the chess.Board at the given move number (or the final position)."""
+    with open(pgn_path, encoding="utf-8") as f:
+        game = chess.pgn.read_game(f)
+    board = game.board()
+    if move_no is None:
+        for move in game.mainline_moves():
+            board.push(move)
+        return board, "final position"
+    for move in game.mainline_moves():
+        if board.fullmove_number == move_no and board.turn == chess.WHITE:
+            return board, f"position before {board.san(move)} (move {move_no})"
+        board.push(move)
+    raise SystemExit(f"Game ends before move {move_no}.")
+
+
+def material_balance(board: chess.Board) -> str:
+    score = 0
+    for sq, piece in board.piece_map().items():
+        v = VALUES.get(piece.piece_type, 0)
+        score += v if piece.color == board.turn else -v
+    # positive = side to move is up material
+    if score == 0:
+        return "Material is equal."
+    who = "side to move" if score > 0 else "opponent"
+    return f"Material: {who} is up {abs(score)} point(s)."
+
+
+def hanging_pieces(board: chess.Board) -> list[str]:
+    """Pieces that are attacked more times than they are defended."""
+    findings = []
+    for sq, piece in board.piece_map().items():
+        if piece.piece_type == chess.KING:
+            continue
+        attackers = board.attackers(not piece.color, sq)
+        defenders = board.attackers(piece.color, sq)
+        if attackers and not defenders:
+            name = PIECE_NAMES.get(piece.piece_type, "piece")
+            findings.append(f"{'White' if piece.color else 'Black'} {name} on {chess.square_name(sq)} is hanging")
+    return findings
+
+
+def king_safety(board: chess.Board) -> list[str]:
+    notes = []
+    for color in (chess.WHITE, chess.BLACK):
+        king_sq = board.king(color)
+        if king_sq is None:
+            continue
+        attackers = board.attackers(not color, king_sq)
+        if attackers:
+            notes.append(f"{'White' if color else 'Black'} king is in check")
+        else:
+            # count enemy attackers near the king
+            ring = chess.SquareSet(chess.BB_KING_ATTACKS[king_sq])
+            nearby = sum(1 for s in ring if board.is_attacked_by(not color, s))
+            if nearby >= 3:
+                notes.append(f"{'White' if color else 'Black'} king looks exposed ({nearby} attackers nearby)")
+    return notes
+
+
+def pawn_structure(board: chess.Board) -> list[str]:
+    notes = []
+    for color in (chess.WHITE, chess.BLACK):
+        files = {}
+        for sq, piece in board.piece_map().items():
+            if piece.piece_type == chess.PAWN and piece.color == color:
+                files.setdefault(chess.square_file(sq), []).append(sq)
+        doubled = [f for f, sqs in files.items() if len(sqs) > 1]
+        if doubled:
+            names = "".join("abcdefgh"[f] for f in doubled)
+            notes.append(f"{'White' if color else 'Black'} has doubled pawns on the {names} file(s)")
+    return notes
+
+
+def gather_facts(board: chess.Board) -> list[str]:
+    facts = [material_balance(board)]
+    facts += hanging_pieces(board)
+    facts += king_safety(board)
+    facts += pawn_structure(board)
+    if board.is_checkmate():
+        facts.append("Checkmate on the board.")
+    elif board.is_stalemate():
+        facts.append("Stalemate.")
+    return facts
+
+
+def analyze(board: chess.Board, engine_path: str, movetime_ms: int, multipv: int = 3):
+    with chess.engine.SimpleEngine.popen_uci(engine_path) as engine:
+        info = engine.analyse(board, chess.engine.Limit(time=movetime_ms / 1000),
+                              multipv=multipv)
+    if not isinstance(info, list):
+        info = [info]
+    lines = []
+    for i, entry in enumerate(info, 1):
+        pv = entry.get("pv", [])
+        san_line = []
+        plies = []
+        b = board.copy()
+        for m in pv:
+            san_line.append(b.san(m))
+            b.push(m)
+            plies.append({"san": san_line[-1], "uci": m.uci(), "fen": b.fen()})
+        score = entry["score"].white()
+        ev = score.score(mate_score=10000)
+        ev_str = f"mate in {ev}" if abs(ev) and entry["score"].is_mate() else f"{ev / 100:+.2f}"
+        lines.append({"rank": i, "eval": ev_str, "pv": " ".join(san_line[:12]),
+                      "plies": plies[:12]})
+    return lines
+
+
+def build_prompt(board: chess.Board, lines: list[dict], facts: list[str]) -> str:
+    top = lines[0]
+    alts = "\n".join(f"  {l['rank']}. eval {l['eval']}: {l['pv']}" for l in lines[1:])
+    fact_text = "\n".join(f"- {f}" for f in facts)
+    turn = "White" if board.turn == chess.WHITE else "Black"
+    return f"""You are a chess coach explaining a position to a club-level player.
+
+Position (FEN): {board.fen()}
+Side to move: {turn}
+Best line (eval {top['eval']}): {top['pv']}
+Other top lines:
+{alts or '  (none)'}
+
+Verified facts about the position:
+{fact_text}
+
+Rules:
+- Explain ONLY using the facts and engine lines above. Do not invent moves or evaluations.
+- If a fact or line seems inconsistent, say so briefly rather than guessing.
+- Structure: (1) what the position is about in 1-2 sentences, (2) why the best move works,
+  (3) what the alternatives try and why they fall short, (4) one concrete thing to watch.
+- Keep it under 250 words. Plain language, no jargon without a quick explanation.
+"""
+
+
+def ask_ollama(prompt: str, model: str) -> str:
+    payload = json.dumps({"model": model, "prompt": prompt, "stream": False,
+                          "options": {"temperature": 0.3}}).encode()
+    req = urllib.request.Request(OLLAMA_URL, data=payload,
+                                 headers={"Content-Type": "application/json"})
+    try:
+        with urllib.request.urlopen(req, timeout=300) as resp:
+            return json.loads(resp.read())["response"].strip()
+    except Exception as e:
+        return f"[LLM unavailable: {e}]\n\nRaw analysis:\n{prompt}"
+
+
+def get_board(args) -> tuple[chess.Board, str]:
+    if args.pgn:
+        return parse_pgn_position(args.pgn, args.move)
+    if args.fen:
+        return chess.Board(args.fen), "FEN"
+    if args.interactive:
+        print("Paste a FEN or PGN (end with a blank line), or 'quit':")
+        lines = []
+        while True:
+            line = sys.stdin.readline()
+            if not line or line.strip().lower() == "quit":
+                return None, ""
+            if not line.strip():
+                text = "\n".join(lines).strip()
+                lines = []
+                if text.startswith("[Event") or "[FEN " in text:
+                    game = chess.pgn.read_game(iter([text]))
+                    board = game.board() if game else chess.Board()
+                    for m in (game.mainline_moves() if game else []):
+                        board.push(m)
+                    return board, "PGN"
+                return chess.Board(text), "FEN"
+            lines.append(line.rstrip())
+    raise SystemExit("Provide --fen, --pgn, or --interactive.")
+
+
+def main():
+    ap = argparse.ArgumentParser(description="Local chess coach")
+    ap.add_argument("--pgn", help="Path to a PGN file")
+    ap.add_argument("--fen", help="FEN string")
+    ap.add_argument("--move", type=int, help="Analyze before White's Nth move")
+    ap.add_argument("--interactive", action="store_true", help="Interactive FEN/PGN input")
+    ap.add_argument("--stockfish", default=os.environ.get("STOCKFISH_PATH"),
+                    help="Path to stockfish binary (or set STOCKFISH_PATH)")
+    ap.add_argument("--movetime", type=int, default=2000, help="Engine think time in ms")
+    ap.add_argument("--model", default=DEFAULT_MODEL, help="Ollama model name")
+    ap.add_argument("--no-llm", action="store_true", help="Skip LLM, print facts only")
+    args = ap.parse_args()
+
+    if not args.stockfish:
+        raise SystemExit("Stockfish not found. Pass --stockfish <path> or set STOCKFISH_PATH.")
+
+    while True:
+        board, src = get_board(args)
+        if board is None:
+            break
+        if args.interactive:
+            print(f"\n=== {src} ===\n{board}\n")
+        facts = gather_facts(board)
+        print("Facts:")
+        for f in facts:
+            print(f"  - {f}")
+        lines = analyze(board, args.stockfish, args.movetime)
+        print("\nTop lines:")
+        for l in lines:
+            print(f"  {l['rank']}. [{l['eval']}] {l['pv']}")
+        if not args.no_llm:
+            print("\nCoach says:\n")
+            print(ask_ollama(build_prompt(board, lines, facts), args.model))
+        print("\n" + "=" * 50)
+        if not args.interactive:
+            break
+
+
+if __name__ == "__main__":
+    main()

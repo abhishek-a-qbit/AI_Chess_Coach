@@ -1,0 +1,337 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Chess Coach</title>
+<style>
+  :root { --light:#f0d9b5; --dark:#b58863; --accent:#4a9eff; }
+  * { box-sizing: border-box; }
+  body { font-family: system-ui, sans-serif; margin: 0; background:#1e1e1e; color:#ddd; height:100vh; display:flex; flex-direction:column; }
+  header { padding: 10px 20px; background:#2a2a2a; border-bottom:1px solid #444;
+           display:flex; align-items:center; gap:14px; }
+  header h1 { margin:0; font-size:1.1rem; flex:1; }
+  select, button.small { background:#1a1a1a; color:#ddd; border:1px solid #555;
+           border-radius:6px; padding:6px 10px; font-size:.85rem; }
+  main { display:flex; gap:20px; padding:20px; flex:1; min-height:0; flex-wrap:wrap; }
+
+  /* left: board + moves */
+  #left { width:400px; flex-shrink:0; display:flex; flex-direction:column; gap:12px; }
+  #board { display:grid; grid-template-columns:repeat(8,48px); grid-template-rows:repeat(8,48px);
+           border:3px solid #555; border-radius:4px; user-select:none; width:max-content; }
+  .sq { width:48px; height:48px; display:flex; align-items:center; justify-content:center;
+        position:relative; }
+  .sq.light { background:var(--light); } .sq.dark { background:var(--dark); }
+  .sq img.pc { width:44px; height:44px; pointer-events:none; display:block; }
+  .sq.last-from::after, .sq.last-to::after { content:""; position:absolute; inset:0;
+        background:rgba(255,220,0,.35); }
+  .coord { position:absolute; font-size:9px; font-family:monospace; opacity:.8; color:inherit; }
+  .sq.light .coord { color:#b58863; } .sq.dark .coord { color:#f0d9b5; }
+  .coord.rank { top:1px; left:3px; } .coord.file { bottom:1px; right:3px; }
+  #controls { display:flex; gap:6px; }
+  #controls button { flex:1; background:#333; color:#ddd; border:1px solid #555;
+           border-radius:6px; padding:7px 4px; cursor:pointer; font-size:.9rem; }
+  #controls button:disabled { opacity:.35; cursor:default; }
+  #moves { background:#2a2a2a; border:1px solid #444; border-radius:8px; padding:10px;
+           max-height:180px; overflow-y:auto; font-family:monospace; font-size:.85rem; }
+  #moves .mv { cursor:pointer; padding:1px 4px; border-radius:3px; display:inline-block; }
+  #moves .mv:hover { background:#555; }
+  #moves .mv.cur { background:var(--accent); color:#fff; }
+  #moves .num { color:#888; }
+  #status { font-size:.8rem; color:#999; min-height:1em; }
+
+  /* right: chat */
+  #chatcol { flex:1; min-width:340px; display:flex; flex-direction:column; min-height:0; }
+  #chat { flex:1; overflow-y:auto; display:flex; flex-direction:column; gap:10px;
+          padding:4px 2px; }
+  .msg { max-width:85%; padding:10px 14px; border-radius:12px; font-size:.92rem;
+         line-height:1.5; white-space:pre-wrap; word-break:break-word; }
+  .msg.user { align-self:flex-end; background:#2f5d9e; color:#fff; border-bottom-right-radius:4px; }
+  .msg.assistant { align-self:flex-start; background:#2a2a2a; border:1px solid #444;
+         border-bottom-left-radius:4px; }
+  .msg.system { align-self:center; background:transparent; color:#888; font-size:.8rem;
+         border:1px dashed #555; }
+  .msg .toolnote { font-size:.75rem; color:#7fb3ff; margin-bottom:4px; }
+  #chips { display:flex; gap:6px; flex-wrap:wrap; padding:6px 0; }
+  #chips button { background:#333; color:#9ecbff; border:1px solid #555; border-radius:14px;
+         padding:5px 12px; font-size:.8rem; cursor:pointer; }
+  #chips button:hover { background:#444; }
+  #inputrow { display:flex; gap:8px; padding-top:8px; }
+  #msgInput { flex:1; background:#1a1a1a; color:#ddd; border:1px solid #555;
+         border-radius:8px; padding:10px; font-size:.95rem; }
+  #sendBtn, #attachBtn { background:var(--accent); color:#fff; border:0; border-radius:8px;
+         padding:0 18px; font-size:.95rem; cursor:pointer; }
+  #attachBtn { background:#444; position:relative; }
+  #attachBtn input { position:absolute; inset:0; opacity:0; cursor:pointer; }
+  #thinking { color:#888; font-size:.85rem; padding:4px 2px; display:none; }
+  .error { color:#ff8080; font-size:.85rem; padding:4px 2px; }
+</style>
+</head>
+<body>
+<header>
+  <h1>♞ Chess Coach</h1>
+  <select id="model"></select>
+  <button class="small" id="resetBtn">New chat</button>
+</header>
+<main>
+  <div id="left">
+    <div id="board"></div>
+    <div id="controls">
+      <button id="toStart">|◀</button>
+      <button id="prevBtn">◀</button>
+      <button id="nextBtn">▶</button>
+      <button id="toEnd">▶|</button>
+      <button id="flipBtn">Flip</button>
+    </div>
+    <div id="status">Start position — White to move</div>
+    <div id="moves"><span class="num">Upload a PGN to browse moves, or ask the coach.</span></div>
+  </div>
+
+  <div id="chatcol">
+    <div id="chat"></div>
+    <div id="chips">
+      <button data-msg="Analyze the current position.">Analyze position</button>
+      <button data-msg="Explain what is going on in this position.">Explain position</button>
+      <button data-msg="What are the best moves here and why?">Best moves?</button>
+      <button data-msg="Review this game and point out my biggest mistakes.">Review my game</button>
+    </div>
+    <div id="thinking">Coach is thinking… (local model, may take a bit)</div>
+    <div class="error" id="err"></div>
+    <div id="inputrow">
+      <input id="msgInput" placeholder="Ask about the position, paste a FEN, or describe a position…" autocomplete="off">
+      <label id="attachBtn">📎 PGN<input type="file" id="pgnFile" accept=".pgn,.txt"></label>
+      <button id="sendBtn">Send</button>
+    </div>
+  </div>
+</main>
+
+<script>
+const PIECE_FILES = {k:"K",q:"Q",r:"R",b:"B",n:"N",p:"P"};
+const FILES = "abcdefgh";
+let flipped = false;
+let boardFen = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1";
+let game = null;          // {sans:[], fens:[], headers:{}}
+let plyIdx = 0;           // index into game.fens; null-ish when no game
+let currentModel = "qwen2.5:3b";
+
+const boardEl = document.getElementById("board");
+const chatEl = document.getElementById("chat");
+const statusEl = document.getElementById("status");
+const movesEl = document.getElementById("moves");
+
+// ---------- board ----------
+function parseFen(fen) {
+  const grid = [];
+  for (const row of fen.split(" ")[0].split("/")) {
+    const r = [];
+    for (const ch of row) {
+      if (/\d/.test(ch)) { for (let i=0;i<+ch;i++) r.push(null); }
+      else r.push({ type: ch.toLowerCase(), color: ch === ch.toUpperCase() ? "w" : "b" });
+    }
+    grid.push(r);
+  }
+  return grid;
+}
+
+function lastMoveUci() {
+  if (!game || plyIdx === 0) return null;
+  // derive from/to by diffing consecutive FENs is overkill; SAN click suffices
+  return null;
+}
+
+function renderBoard(fen) {
+  const grid = parseFen(fen);
+  boardEl.innerHTML = "";
+  for (let dr=0; dr<8; dr++) for (let dc=0; dc<8; dc++) {
+    const ri = flipped ? 7-dr : dr, fi = flipped ? 7-dc : dc;
+    const sq = document.createElement("div");
+    sq.className = "sq " + (((ri+fi)%2===0) ? "light" : "dark");
+    const pc = grid[ri][fi];
+    if (pc) {
+      const img = document.createElement("img");
+      img.className = "pc";
+      img.src = `/static/pieces/${pc.color}${PIECE_FILES[pc.type]}.svg`;
+      img.alt = `${pc.color}${pc.type}`; img.draggable = false;
+      sq.appendChild(img);
+    }
+    if (dc===0) { const c=document.createElement("span"); c.className="coord rank"; c.textContent=8-ri; sq.appendChild(c); }
+    if (dr===7) { const c=document.createElement("span"); c.className="coord file"; c.textContent=FILES[fi]; sq.appendChild(c); }
+    boardEl.appendChild(sq);
+  }
+}
+
+function updateNav() {
+  const has = !!game;
+  document.getElementById("toStart").disabled = !has || plyIdx===0;
+  document.getElementById("prevBtn").disabled = !has || plyIdx===0;
+  document.getElementById("nextBtn").disabled = !has || plyIdx>=game.sans.length;
+  document.getElementById("toEnd").disabled = !has || plyIdx>=game.sans.length;
+  renderMoves();
+  const who = boardFen.split(" ")[1]==="w" ? "White" : "Black";
+  if (has && plyIdx>0) {
+    const n = Math.ceil(plyIdx/2);
+    const side = plyIdx%2===1 ? "White" : "Black";
+    statusEl.textContent = `Move ${n} ${side==='White'?'.':'…'} — after ${game.sans[plyIdx-1]} — ${who} to move`;
+  } else if (has) {
+    statusEl.textContent = "Start position — White to move";
+  } else {
+    statusEl.textContent = `${who} to move`;
+  }
+}
+
+function renderMoves() {
+  movesEl.innerHTML = "";
+  if (!game) { movesEl.innerHTML = '<span class="num">Upload a PGN to browse moves, or ask the coach.</span>'; return; }
+  for (let i=0;i<game.sans.length;i++) {
+    if (i%2===0) {
+      const num = document.createElement("span");
+      num.className = "num"; num.textContent = (i/2+1) + ".";
+      movesEl.appendChild(num);
+    }
+    const s = document.createElement("span");
+    s.className = "mv" + (i+1===plyIdx ? " cur" : "");
+    s.textContent = game.sans[i];
+    s.onclick = () => gotoPly(i+1);
+    movesEl.appendChild(s);
+  }
+}
+
+function gotoPly(n) {
+  if (!game) return;
+  plyIdx = Math.max(0, Math.min(n, game.sans.length));
+  boardFen = game.fens[plyIdx];
+  renderBoard(boardFen); updateNav();
+}
+
+document.getElementById("toStart").onclick = () => gotoPly(0);
+document.getElementById("prevBtn").onclick = () => gotoPly(plyIdx-1);
+document.getElementById("nextBtn").onclick = () => gotoPly(plyIdx+1);
+document.getElementById("toEnd").onclick = () => gotoPly(game.sans.length);
+document.getElementById("flipBtn").onclick = () => { flipped=!flipped; renderBoard(boardFen); };
+
+// ---------- chat ----------
+function addMsg(role, text, isHtml) {
+  const d = document.createElement("div");
+  d.className = "msg " + role;
+  if (isHtml) d.innerHTML = text; else d.textContent = text;
+  chatEl.appendChild(d);
+  chatEl.scrollTop = chatEl.scrollHeight;
+  return d;
+}
+
+function setBusy(b) {
+  document.getElementById("thinking").style.display = b ? "block" : "none";
+  document.getElementById("sendBtn").disabled = b;
+  document.getElementById("msgInput").disabled = b;
+}
+
+async function send(text) {
+  text = (text || document.getElementById("msgInput").value).trim();
+  if (!text) return;
+  document.getElementById("msgInput").value = "";
+  addMsg("user", text);
+  setBusy(true); document.getElementById("err").textContent = "";
+  const bubble = addMsg("assistant", "");
+  const thinkEl = document.getElementById("thinking");
+  try {
+    const r = await fetch("/api/chat", {
+      method:"POST", headers:{"Content-Type":"application/json"},
+      body: JSON.stringify({message:text, model:currentModel})
+    });
+    if (!r.ok) {
+      const d = await r.json().catch(() => ({}));
+      throw new Error(d.detail || r.statusText);
+    }
+    const reader = r.body.getReader();
+    const dec = new TextDecoder();
+    let buf = "";
+    for (;;) {
+      const {done, value} = await reader.read();
+      if (done) break;
+      buf += dec.decode(value, {stream:true});
+      let idx;
+      while ((idx = buf.indexOf("\n\n")) >= 0) {
+        const raw = buf.slice(0, idx); buf = buf.slice(idx + 2);
+        for (const line of raw.split("\n")) {
+          if (!line.startsWith("data: ")) continue;
+          let ev;
+          try { ev = JSON.parse(line.slice(6)); } catch { continue; }
+          if (ev.type === "token") {
+            bubble.textContent += ev.text;
+            chatEl.scrollTop = chatEl.scrollHeight;
+          } else if (ev.type === "tool") {
+            thinkEl.textContent = `Using tool: ${ev.name}…`;
+          } else if (ev.type === "done") {
+            applySnap(ev);
+          } else if (ev.type === "error") {
+            throw new Error(ev.message);
+          }
+        }
+      }
+    }
+    if (!bubble.textContent.trim()) bubble.textContent = "(no response)";
+  } catch(e) {
+    bubble.textContent += (bubble.textContent ? "\n" : "") + "[error: " + e.message + "]";
+    document.getElementById("err").textContent = "Error: " + e.message;
+  } finally {
+    thinkEl.textContent = "Coach is thinking… (local model, may take a bit)";
+    setBusy(false);
+  }
+}
+
+function applySnap(d) {
+  // board/game context returned by the agent
+  if (d.sans && d.sans.length) {
+    game = {sans:d.sans, fens:d.fens, headers:d.headers||{}};
+    plyIdx = Math.min(d.ply ?? d.sans.length, game.sans.length);
+    boardFen = game.fens[plyIdx];
+  } else if (d.fen) {
+    boardFen = d.fen;
+    game = null; plyIdx = 0;
+  }
+  renderBoard(boardFen); updateNav();
+}
+
+document.getElementById("sendBtn").onclick = () => send();
+document.getElementById("msgInput").addEventListener("keydown", e => {
+  if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); send(); }
+});
+document.querySelectorAll("#chips button").forEach(b =>
+  b.onclick = () => send(b.dataset.msg));
+
+// ---------- PGN upload ----------
+document.getElementById("pgnFile").addEventListener("change", async e => {
+  const f = e.target.files[0]; if (!f) return;
+  const fd = new FormData(); fd.append("pgn_file", f);
+  document.getElementById("err").textContent = "";
+  try {
+    const r = await fetch("/api/pgn", {method:"POST", body:fd});
+    const d = await r.json();
+    if (!r.ok) throw new Error(d.detail || r.statusText);
+    game = {sans:d.sans, fens:d.fens, headers:d.headers||{}};
+    plyIdx = d.ply; boardFen = d.fen;
+    renderBoard(boardFen); updateNav();
+    addMsg("system", `📄 Loaded: ${d.summary}. Board is at the final position — use ◀ ▶ to browse, or ask me about any move.`);
+  } catch(err) { document.getElementById("err").textContent = "Upload failed: " + err.message; }
+  e.target.value = "";
+});
+
+// ---------- model + reset ----------
+fetch("/api/models").then(r=>r.json()).then(d => {
+  const sel = document.getElementById("model"); sel.innerHTML = "";
+  (d.models.length ? d.models : ["qwen2.5:3b"]).forEach(m => {
+    const o = document.createElement("option"); o.value=o.textContent=m; sel.appendChild(o);
+  });
+  currentModel = sel.value;
+  sel.onchange = () => currentModel = sel.value;
+});
+document.getElementById("resetBtn").onclick = async () => {
+  await fetch("/api/reset", {method:"POST"});
+  chatEl.innerHTML = "";
+  addMsg("system", "New conversation started. Board context kept.");
+};
+
+addMsg("assistant", "Hi! I'm your local chess coach. Upload a PGN with the 📎 button, paste a FEN into the chat, or click a suggestion below. I can analyze positions with Stockfish and explain them — everything stays on your machine.");
+renderBoard(boardFen); updateNav();
+</script>
+</body>
+</html>

@@ -1,0 +1,136 @@
+"""Web UI for the chess coach (LangGraph agent + Stockfish + local LLM).
+
+Run: uvicorn app:app --port 8001
+"""
+
+from __future__ import annotations
+
+import json
+import os
+
+import chess
+import chess.pgn
+from fastapi import FastAPI, File, Form, HTTPException, UploadFile
+from fastapi.responses import FileResponse, StreamingResponse
+from fastapi.staticfiles import StaticFiles
+from langchain_core.messages import HumanMessage
+from pydantic import BaseModel
+
+import agent
+import coach
+
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+OLLAMA_TAGS = "http://localhost:11434/api/tags"
+
+app = FastAPI(title="Chess Coach")
+app.mount("/static", StaticFiles(directory=os.path.join(BASE_DIR, "static")), name="static")
+
+
+@app.get("/")
+def index():
+    return FileResponse(os.path.join(BASE_DIR, "static", "index.html"))
+
+
+@app.get("/api/models")
+def models():
+    import json
+    import urllib.request
+    try:
+        with urllib.request.urlopen(OLLAMA_TAGS, timeout=5) as resp:
+            data = json.loads(resp.read())
+        return {"models": [m["name"] for m in data.get("models", [])]}
+    except Exception:
+        return {"models": [], "error": "Ollama not reachable"}
+
+
+class ChatIn(BaseModel):
+    message: str
+    model: str = coach.DEFAULT_MODEL
+
+
+def _sse(payload: dict) -> str:
+    return f"data: {json.dumps(payload)}\n\n"
+
+
+@app.post("/api/chat")
+async def chat_endpoint(body: ChatIn):
+    """Stream the coach's reply as Server-Sent Events.
+
+    Event types: {"type":"token","text":...} LLM tokens,
+    {"type":"tool","name":...} tool calls, {"type":"done",...state},
+    {"type":"error","message":...}
+    """
+    if not body.message.strip():
+        raise HTTPException(400, "Empty message")
+    graph = agent.get_graph(body.model)
+    config = {"configurable": {"thread_id": agent.THREAD_ID}}
+
+    async def stream():
+        try:
+            async for ev in graph.astream_events(
+                    {"messages": [HumanMessage(content=body.message.strip())]},
+                    config=config, version="v2"):
+                kind = ev["event"]
+                if kind == "on_chat_model_stream":
+                    text = getattr(ev["data"]["chunk"], "content", "")
+                    if isinstance(text, str) and text:
+                        yield _sse({"type": "token", "text": text})
+                elif kind == "on_tool_start":
+                    yield _sse({"type": "tool", "name": ev["name"]})
+            yield _sse({"type": "done", **agent.game_snapshot()})
+        except Exception as e:
+            yield _sse({"type": "error",
+                        "message": f"{type(e).__name__}: {e}"})
+
+    return StreamingResponse(stream(), media_type="text/event-stream",
+                             headers={"Cache-Control": "no-cache",
+                                      "X-Accel-Buffering": "no"})
+
+
+@app.post("/api/pgn")
+def upload_pgn(pgn_file: UploadFile | None = File(None),
+               pgn_text: str = Form("")):
+    """Upload a PGN file or paste PGN text; loads it into the board context."""
+    text = ""
+    if pgn_file is not None and pgn_file.filename:
+        text = pgn_file.file.read().decode("utf-8", errors="replace")
+    else:
+        text = pgn_text
+    if not text.strip():
+        raise HTTPException(400, "No PGN provided")
+    try:
+        game = agent.load_pgn_text(text)
+    except Exception as e:
+        raise HTTPException(400, f"Could not parse PGN: {e}")
+    h = game["headers"]
+    return {
+        "headers": h,
+        "sans": game["sans"],
+        "fens": game["fens"],
+        "ply": len(game["sans"]),
+        "fen": game["fens"][-1],
+        "summary": f"{h.get('White','?')} vs {h.get('Black','?')} — {len(game['sans'])} half-moves",
+    }
+
+
+@app.get("/api/state")
+def state():
+    return agent.game_snapshot()
+
+
+@app.post("/api/reset")
+def reset():
+    agent.reset_conversation()
+    return {"ok": True}
+
+
+@app.post("/api/fen")
+def set_fen(fen: str = Form(...)):
+    try:
+        chess.Board(fen)
+    except ValueError as e:
+        raise HTTPException(400, f"Invalid FEN: {e}")
+    import chess as _c
+    agent.CTX["fen"] = fen
+    agent.CTX["ply"] = None
+    return agent.game_snapshot()
