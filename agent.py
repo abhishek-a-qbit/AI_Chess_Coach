@@ -40,6 +40,7 @@ CTX: dict = {
     "ply": 0,       # index into game["fens"]; None when position set manually
     "stack": [],    # fens for undo of manual/play_move pushes
     "demo": None,   # fens to animate once (set by play_line, popped by snapshot)
+    "agent_color": None,  # which side the agent plays in vs-the-user mode
 }
 
 
@@ -71,6 +72,56 @@ def load_pgn_text(pgn_text: str) -> dict:
     CTX["ply"] = len(sans)
     CTX["stack"] = []
     return CTX["game"]
+
+
+def coach_move(movetime_ms: int = 300) -> str:
+    """Engine plays the side-to-move's best move (agent-as-opponent mode)."""
+    import chess.engine
+    board = _current_board()
+    sf = _sf()
+    if not sf:
+        return "Stockfish not found — cannot move."
+    mover = "White" if board.turn == chess.WHITE else "Black"
+    with chess.engine.SimpleEngine.popen_uci(sf) as engine:
+        info = engine.analyse(board, chess.engine.Limit(time=movetime_ms / 1000))
+    best = info["pv"][0] if info.get("pv") else None
+    if best is None:
+        return "Engine returned no move."
+    san = board.san(best)
+    CTX["stack"].append(CTX["fen"])
+    board.push(best)
+    CTX["fen"] = board.fen()
+    CTX["ply"] = None
+    CTX["demo"] = [board.fen()]
+    tail = " Checkmate!" if board.is_checkmate() else " (check)" if board.is_check() else ""
+    return f"{mover} played {san}.{tail}"
+
+
+def opponent_setup(message: str):
+    """Detect role setup ('you play white' / 'I play as black'); set CTX color."""
+    text = message.lower()
+    col = None
+    m = re.search(r"\brole\s+of\s+(white|black)\b|\byou(?:'re| are| play|"
+                  r" take)?\s*(?:as\s+|the\s+)?(white|black)\b", text)
+    if m:
+        w = m.group(1) or m.group(2)
+        col = chess.WHITE if w == "white" else chess.BLACK
+    m2 = re.search(r"\bi(?:'m| am)?\s*(?:playing\s+)?as\s+(white|black)\b", text)
+    if m2 and col is None:
+        col = chess.BLACK if m2.group(1) == "white" else chess.WHITE
+    if col is not None:
+        CTX["agent_color"] = col
+    return CTX.get("agent_color")
+
+
+_OPPONENT_TURN = re.compile(
+    r"\byour\s+(?:turn|move)\b|\byou\s+(?:to\s+move|should\s+move|play|move|go)\b"
+    r"|\bmove\s+for\s+(?:me|us|white|black)\b", re.I)
+
+
+def wants_agent_move(message: str) -> bool:
+    """True if the message asks the agent to make its move."""
+    return bool(_OPPONENT_TURN.search(message))
 
 
 def game_snapshot() -> dict:
@@ -407,6 +458,16 @@ class CoachState(TypedDict):
     messages: Annotated[list, add_messages]
 
 
+def _placement(board: chess.Board) -> str:
+    """Compact 'White: Ke1 Qd1 ...' / 'Black: ...' piece-square list."""
+    lines = {"w": [], "b": []}
+    for sq, p in board.piece_map().items():
+        letter = chess.piece_symbol(p.piece_type).upper()
+        lines["w" if p.color else "b"].append(f"{letter}{chess.square_name(sq)}")
+    return ("White: " + " ".join(sorted(lines["w"])) + "\n"
+            "Black: " + " ".join(sorted(lines["b"])))
+
+
 def _system_prompt() -> str:
     g = CTX["game"]
     if g:
@@ -427,6 +488,7 @@ and to navigate a loaded PGN game.
 
 Current context:
 - Board FEN: {CTX['fen']}
+- Pieces on board:\n{_placement(_current_board())}
 - PGN game: {game_info}
 
 Rules:
@@ -443,6 +505,11 @@ Rules:
   tell the user it may take a moment, then summarize the biggest swings.
 - The board automatically follows your goto_ply/load_pgn/set_fen calls, so
   navigate as you explain — the user sees each position you mention.
+- When playing AGAINST the user, you are the side shown as agent_color.
+  On your turn the app moves your pieces for you (coach_move) — just
+  comment on the move. On the user's turn, encourage them; NEVER call
+  play_move/play_line for their side. If they ask you to move when it's
+  their turn, say it's their move.
 - You CAN move pieces to demonstrate: use play_move("Nf3") (SAN or UCI) for a
   single move, or play_line("Nf3 Nxe5 Bxe5") to animate a whole variation —
   the user watches the board move through every position. When showing a
@@ -454,8 +521,9 @@ Rules:
 - Only discuss moves that actually appear in the loaded game above (or in
   tool results). NEVER invent moves, variations, or games — if the user asks
   about moves not in the PGN, say so.
-- Explain using ONLY the tool results and the position. Never invent engine
-  lines or evaluations.
+- Explain using ONLY the tool results, the Pieces list above, and the
+  position. NEVER guess where pieces are — check the Pieces list first.
+  Never invent engine lines, evaluations, or piece locations.
 - If no game is loaded and the user asks about "the game", ask them to upload a PGN.
 - NEVER write tool calls, JSON, or code in your reply text — invoke tools
   silently through the tool mechanism only.

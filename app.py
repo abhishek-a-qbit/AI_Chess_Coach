@@ -83,6 +83,29 @@ async def chat_endpoint(body: ChatIn):
                        f"{out}\n\nNow summarize this for the user: the biggest "
                        f"eval swings, which moves were mistakes/blunders, and "
                        f"one lesson. Do NOT call tools or invent moves.]")
+        agent_col = agent.opponent_setup(user_text)
+        if agent.wants_agent_move(user_text) and agent_col is not None:
+            board = agent._current_board()
+            if board.turn == agent_col:
+                # It's genuinely the agent's turn — move deterministically so
+                # pieces actually move; the LLM only comments.
+                yield _sse({"type": "tool", "name": "coach_move"})
+                try:
+                    out = agent.coach_move(300)
+                except Exception as e:
+                    out = f"coach_move failed: {e}"
+                content = (f"[System directive: it was YOUR turn as "
+                           f"{'White' if agent_col else 'Black'}. coach_move "
+                           f"was ALREADY RUN — result: {out}\n"
+                           f"Reply in one or two sentences: the move you "
+                           f"played and a brief pointer for your opponent. "
+                           f"Do NOT call tools or describe other moves.]")
+            else:
+                content = (f"[System directive: it is NOT your turn — it's "
+                           f"{'Black' if agent_col else 'White'}'s move. The "
+                           f"user plays that side by clicking pieces on the "
+                           f"board. Encourage them briefly; do NOT call "
+                           f"play_move/play_line — only you move YOUR side.]")
         try:
             async for ev in graph.astream_events(
                     {"messages": [HumanMessage(content=content)]},
