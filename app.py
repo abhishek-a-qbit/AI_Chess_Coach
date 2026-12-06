@@ -94,25 +94,52 @@ async def chat_endpoint(body: ChatIn):
                     out = agent.coach_move(300)
                 except Exception as e:
                     out = f"coach_move failed: {e}"
-                content = (f"[System directive: it was YOUR turn as "
-                           f"{'White' if agent_col else 'Black'}. coach_move "
-                           f"was ALREADY RUN — result: {out}\n"
-                           f"Reply in one or two sentences: the move you "
-                           f"played and a brief pointer for your opponent. "
-                           f"Do NOT call tools or describe other moves.]")
+                um = agent.CTX.get("last_user_move") or {}
+                u_txt = (f" The user just played {um.get('san','?')} "
+                         f"(eval {um.get('eval','?')}, their best replies "
+                         f"were {', '.join(um.get('replies',[])) or 'none'}).")
+                content = (f"[System directive: YOU are the coach playing "
+                           f"{'White' if agent_col else 'Black'} AGAINST the "
+                           f"user, who plays {'Black' if agent_col else 'White'}. "
+                           f"coach_move was ALREADY RUN — result: {out}\n"
+                           f"{u_txt}\nBoard now:\n{agent._current_board()}\n"
+                           f"Write ~120 words covering BOTH moves: (1) what "
+                           f"the USER's move did, (2) the move YOU (your "
+                           f"color) just played and why — say 'I played'/"
+                           f"'White played', NEVER 'your move' for your own "
+                           f"move; (3) what the eval means for THEM; (4) what "
+                           f"they should watch/do next. Use the board diagram "
+                           f"to reference pieces accurately. Do NOT call "
+                           f"tools.]")
             else:
                 content = (f"[System directive: it is NOT your turn — it's "
                            f"{'Black' if agent_col else 'White'}'s move. The "
                            f"user plays that side by clicking pieces on the "
                            f"board. Encourage them briefly; do NOT call "
                            f"play_move/play_line — only you move YOUR side.]")
+        if content == user_text and agent.wants_analysis(user_text):
+            # Ground position questions in verified facts + engine lines so
+            # the small model can't hallucinate piece/pawn locations.
+            yield _sse({"type": "tool", "name": "position_brief"})
+            try:
+                brief = agent.position_brief(250)
+            except Exception as e:
+                brief = f"position_brief failed: {e}"
+            content = (f"[System directive: verified data for the CURRENT "
+                       f"position:\n{brief}\n\nAnswer the user's question "
+                       f"using ONLY this data. Describe pieces/pawns ONLY as "
+                       f"listed — never invent positions. Do NOT call tools.]")
         try:
             async for ev in graph.astream_events(
                     {"messages": [HumanMessage(content=content)]},
                     config=config, version="v2"):
                 kind = ev["event"]
                 if kind == "on_chat_model_stream":
-                    text = getattr(ev["data"]["chunk"], "content", "")
+                    chunk = ev["data"]["chunk"]
+                    text = getattr(chunk, "content", "")
+                    if isinstance(text, list):  # Gemini returns content blocks
+                        text = "".join(p.get("text", "") if isinstance(p, dict)
+                                       else str(p) for p in text)
                     if isinstance(text, str) and text:
                         yield _sse({"type": "token", "text": text})
                 elif kind == "on_tool_start":
@@ -247,6 +274,23 @@ def play_move(fen: str = Form(...), uci: str = Form(...)):
     status = ("checkmate" if board.is_checkmate() else
               "stalemate" if board.is_stalemate() else
               "check" if board.is_check() else "ok")
+    # quick eval so opponent-mode commentary can cover the USER's move too
+    try:
+        import chess.engine
+        sf = coach.find_stockfish()
+        if sf:
+            with chess.engine.SimpleEngine.popen_uci(sf) as eng:
+                info = eng.analyse(board, chess.engine.Limit(time=0.2),
+                                   multipv=2)
+                infos = info if isinstance(info, list) else [info]
+                s = infos[0]["score"].white()
+                ev = (f"mate in {s.score()}" if s.is_mate()
+                      else f"{(s.score() or 0)/100:+.1f}")
+                replies = [board.san(e["pv"][0]) for e in infos if e.get("pv")]
+            agent.CTX["last_user_move"] = {"san": san, "eval": ev,
+                                           "replies": replies}
+    except Exception:
+        pass
     return {"fen": board.fen(), "san": san, "status": status}
 
 

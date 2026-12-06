@@ -26,6 +26,19 @@ from langgraph.prebuilt import ToolNode
 
 import coach
 
+
+def _load_env() -> None:
+    p = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".env")
+    if os.path.exists(p):
+        for line in open(p, encoding="utf-8"):
+            line = line.strip()
+            if line and not line.startswith("#") and "=" in line:
+                k, v = line.split("=", 1)
+                os.environ.setdefault(k.strip(), v.strip().strip("'\""))
+
+
+_load_env()
+
 OLLAMA_BASE = "http://localhost:11434"
 THREAD_ID = "default"
 
@@ -83,18 +96,47 @@ def coach_move(movetime_ms: int = 300) -> str:
         return "Stockfish not found — cannot move."
     mover = "White" if board.turn == chess.WHITE else "Black"
     with chess.engine.SimpleEngine.popen_uci(sf) as engine:
-        info = engine.analyse(board, chess.engine.Limit(time=movetime_ms / 1000))
-    best = info["pv"][0] if info.get("pv") else None
-    if best is None:
-        return "Engine returned no move."
-    san = board.san(best)
-    CTX["stack"].append(CTX["fen"])
-    board.push(best)
+        infos = engine.analyse(board, chess.engine.Limit(time=movetime_ms / 1000),
+                               multipv=3)
+        if not isinstance(infos, list):
+            infos = [infos]
+        alts = []
+        for e in infos[1:]:
+            if e.get("pv"):
+                s = e["score"].white()
+                cp = s.score() if not s.is_mate() else (9000 if s.score() > 0 else -9000)
+                alts.append(f"{board.san(e['pv'][0])} ({(cp or 0)/100:+.1f})")
+        best = infos[0]["pv"][0] if infos[0].get("pv") else None
+        if best is None:
+            return "Engine returned no move."
+        san = board.san(best)
+        CTX["stack"].append(CTX["fen"])
+        board.push(best)
+        # eval + the OPPONENT's best replies on the new position
+        try:
+            post = engine.analyse(board, chess.engine.Limit(time=0.3),
+                                  multipv=3)
+            if not isinstance(post, list):
+                post = [post]
+            replies = []
+            for e in post:
+                if e.get("pv"):
+                    rs = e["score"].white()
+                    rcp = rs.score() if not rs.is_mate() else (9000 if rs.score() > 0 else -9000)
+                    replies.append(f"{board.san(e['pv'][0])} ({(rcp or 0)/100:+.1f})")
+            ev_s = post[0]["score"].white()
+            ev = (f"mate in {ev_s.score()}" if ev_s.is_mate()
+                  else f"{(ev_s.score() or 0)/100:+.1f}")
+        except Exception:
+            replies, ev = [], "?"
     CTX["fen"] = board.fen()
     CTX["ply"] = None
     CTX["demo"] = [board.fen()]
     tail = " Checkmate!" if board.is_checkmate() else " (check)" if board.is_check() else ""
-    return f"{mover} played {san}.{tail}"
+    opp = "Black" if mover == "White" else "White"
+    return (f"{mover} played {san}.{tail} Eval now {ev} (positive favors White). "
+            f"{opp}'s best replies: {', '.join(replies) if replies else 'none'}. "
+            f"Other options {mover} had: {', '.join(alts) if alts else 'none'}.")
 
 
 def opponent_setup(message: str):
@@ -119,6 +161,36 @@ _OPPONENT_TURN = re.compile(
     r"|\bmove\s+for\s+(?:me|us|white|black)\b", re.I)
 
 
+_ANALYSIS_INTENT = re.compile(
+    r"analy|explain|position|evaluat|\beval\b|best\s+move|what\s+(?:should|move)"
+    r"|how\s+(?:should|to\s+play)|suggest|pawn|knight|bishop|rook|queen|square",
+    re.I)
+
+
+def wants_analysis(message: str) -> bool:
+    return bool(_ANALYSIS_INTENT.search(message))
+
+
+def position_brief(movetime_ms: int = 300) -> str:
+    """Deterministic facts + engine lines for the current position."""
+    board = _current_board()
+    out = [f"FEN: {board.fen()}",
+           f"Side to move: {'White' if board.turn else 'Black'}",
+           "Pieces:", _placement(board), "", "Facts:"]
+    out += [f"- {f}" for f in coach.gather_facts(board)]
+    sf = _sf()
+    if sf:
+        try:
+            lines = coach.analyze(board, sf, int(movetime_ms), multipv=2)
+            out.append("\nEngine lines:")
+            out += [f"{l['rank']}. [{l['eval']}] {l['pv']}" for l in lines]
+        except Exception as e:
+            out.append(f"engine error: {e}")
+    else:
+        out.append("(Stockfish not found)")
+    return "\n".join(out)
+
+
 def wants_agent_move(message: str) -> bool:
     """True if the message asks the agent to make its move."""
     return bool(_OPPONENT_TURN.search(message))
@@ -127,7 +199,10 @@ def wants_agent_move(message: str) -> bool:
 def game_snapshot() -> dict:
     g = CTX["game"]
     snap = {"fen": CTX["fen"], "ply": CTX["ply"], "manual": CTX["ply"] is None,
-            "demo": CTX.pop("demo", None)}
+            "demo": CTX.pop("demo", None),
+            "agent_color": ("w" if CTX.get("agent_color") == chess.WHITE
+                            else "b" if CTX.get("agent_color") == chess.BLACK
+                            else None)}
     if g:
         snap.update({"sans": g["sans"], "fens": g["fens"],
                      "headers": g["headers"], "opening": g.get("opening")})
@@ -472,14 +547,25 @@ def _system_prompt() -> str:
     g = CTX["game"]
     if g:
         h = g["headers"]
-        movetext = " ".join(g["sans"])
+        parts = []
+        for i, s in enumerate(g["sans"]):
+            if i % 2 == 0:
+                parts.append(f"{i//2 + 1}.")
+            parts.append(s)
+        movetext = " ".join(parts)
         if len(movetext) > 3000:
             movetext = movetext[:3000] + " …"
         opening = g.get("opening") or "unknown"
+        last_txt = ""
+        ply = CTX.get("ply") or 0
+        if 0 < ply <= len(g["sans"]):
+            lcol = "White" if ply % 2 == 1 else "Black"
+            last_txt = (f"\nLast move: {lcol} played {g['sans'][ply-1]}.")
         game_info = (f"{h.get('White','?')} vs {h.get('Black','?')} "
                      f"({h.get('Result','?')}), {len(g['sans'])} half-moves.\n"
                      f"Opening: {opening}\n"
-                     f"Moves: {movetext}\nViewing ply {CTX['ply']} of {len(g['fens'])-1}")
+                     f"Moves: {movetext}\nViewing ply {CTX['ply']} of {len(g['fens'])-1}"
+                     f"{last_txt}")
     else:
         game_info = "none loaded"
     return f"""You are a friendly chess coach chatting with a club-level player.
@@ -506,6 +592,8 @@ Rules:
 - The board automatically follows your goto_ply/load_pgn/set_fen calls, so
   navigate as you explain — the user sees each position you mention.
 - When playing AGAINST the user, you are the side shown as agent_color.
+  Address the user as your OPPONENT: 'I played X'/'White played X' for
+  your moves, 'you' for theirs — never say 'your move' about your own.
   On your turn the app moves your pieces for you (coach_move) — just
   comment on the move. On the user's turn, encourage them; NEVER call
   play_move/play_line for their side. If they ask you to move when it's
@@ -577,7 +665,10 @@ async def _agent_node(state: CoachState) -> dict:
     if result is None:
         result = AIMessage(content="")
     if not result.tool_calls:
-        leaked = _extract_tool_call(result.content)
+        content = result.content if isinstance(result.content, str) else "".join(
+            p.get("text", "") if isinstance(p, dict) else str(p)
+            for p in (result.content or []))
+        leaked = _extract_tool_call(content)
         if leaked:
             obj, s, e = leaked
             args = obj.get("arguments", {})
@@ -586,7 +677,7 @@ async def _agent_node(state: CoachState) -> dict:
                     args = json.loads(args)
                 except json.JSONDecodeError:
                     args = {}
-            cleaned = (result.content[:s] + result.content[e:]).strip()
+            cleaned = (content[:s] + content[e:]).strip()
             result = AIMessage(
                 content=cleaned,
                 tool_calls=[{"name": obj["name"], "args": args,
@@ -600,10 +691,24 @@ _graphs: dict[str, tuple] = {}
 
 def get_graph(model: str):
     """Return (compiled_graph, bound_llm) for a model, building on first use."""
-    if model not in _graphs:
-        llm = ChatOllama(model=model, base_url=OLLAMA_BASE, temperature=0.3,
-                         reasoning=False, num_ctx=4096,
-                         keep_alive="30m").bind_tools(TOOLS)
+    provider = os.environ.get("COACH_PROVIDER", "ollama")
+    key = f"{provider}:{model}"
+    if key not in _graphs:
+        if provider in ("openai", "cloud") and os.environ.get("OPENAI_API_KEY"):
+            from langchain_openai import ChatOpenAI
+            llm = ChatOpenAI(model=os.environ.get("COACH_MODEL", "gpt-4o-mini"),
+                             api_key=os.environ["OPENAI_API_KEY"],
+                             temperature=0.3).bind_tools(TOOLS)
+        elif provider == "gemini" and os.environ.get("GEMINI_API_KEY"):
+            from langchain_google_genai import ChatGoogleGenerativeAI
+            llm = ChatGoogleGenerativeAI(
+                model=os.environ.get("COACH_MODEL", "gemini-3.5-flash-lite"),
+                google_api_key=os.environ["GEMINI_API_KEY"],
+                temperature=0.3).bind_tools(TOOLS)
+        else:
+            llm = ChatOllama(model=model, base_url=OLLAMA_BASE, temperature=0.3,
+                             reasoning=False, num_ctx=4096,
+                             keep_alive="30m").bind_tools(TOOLS)
         g = StateGraph(CoachState)
         g.add_node("agent", _agent_node)
         g.add_node("tools", ToolNode(TOOLS))
@@ -611,8 +716,8 @@ def get_graph(model: str):
         g.add_conditional_edges("agent", _should_continue,
                                 {"tools": "tools", END: END})
         g.add_edge("tools", "agent")
-        _graphs[model] = (g.compile(checkpointer=MemorySaver()), llm)
-    graph, llm = _graphs[model]
+        _graphs[key] = (g.compile(checkpointer=MemorySaver()), llm)
+    graph, llm = _graphs[key]
     global _ACTIVE_LLM
     _ACTIVE_LLM = llm
     return graph

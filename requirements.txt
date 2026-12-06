@@ -5,3 +5,5 @@ python-multipart==0.0.21
 langgraph==1.2.25
 langchain-ollama==1.2.0
 langchain-core==1.9.1
+langchain-openai==1.8.7
+langchain-google-genai==4.5.4

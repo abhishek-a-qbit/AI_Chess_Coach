@@ -164,6 +164,7 @@ let selSq = null, legalMap = null;
 let curArrow = null;      // hint arrow uci to redraw
 let isBusy = false;
 let reviewedKey = null;   // game signature already auto-reviewed
+let agentColor = null;    // "w"/"b" when agent plays against the user
 
 const boardEl = document.getElementById("board");
 const chatEl = document.getElementById("chat");
@@ -299,7 +300,6 @@ function pieceAt(name) {
 }
 
 async function onSquareClick(name) {
-  if (isBusy) return;   // don't let clicks race the agent's demo moves
   const pc = pieceAt(name);
   // clicking own piece (or empty with no selection) → select/deselect
   if (!legalMap || (pc && pc.color === turnColor() && name !== selSq)) {
@@ -330,7 +330,11 @@ async function doMove(uci) {
   renderBoard(boardFen); updateNav();
   const extra = d.status === "ok" ? "" : ` (${d.status})`;
   statusEl.textContent = `${d.san}${extra} — ${boardFen.split(" ")[1]==="w"?"White":"Black"} to move`;
-  if (coachMode) send(`[coach mode] I just played ${d.san}. Use analyze_position and give brief feedback on whether it was a good move.`, {echo:false});
+  if (agentColor) {
+    send("[opponent mode] your turn", {echo:false});   // agent moves + comments automatically
+  } else if (coachMode) {
+    send(`[coach mode] I just played ${d.san}. Use analyze_position and give brief feedback on whether it was a good move.`, {echo:false});
+  }
 }
 
 document.getElementById("undoBtn").onclick = async () => {
@@ -500,6 +504,7 @@ async function send(text, opts) {
 function applySnap(d) {
   // board/game context returned by the agent
   manualPos = !!d.manual;
+  agentColor = d.agent_color || null;
   if (d.manual) {
     boardFen = d.fen;   // user/agent moved off the loaded game — keep it browsable
   } else if (d.sans && d.sans.length) {
