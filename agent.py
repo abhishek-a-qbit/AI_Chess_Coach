@@ -18,7 +18,7 @@ import chess
 import chess.pgn
 from langchain_core.messages import AIMessage, HumanMessage, SystemMessage
 from langchain_core.tools import tool
-from langchain_openai import ChatOpenAI
+from langchain_ollama import ChatOllama
 from langgraph.checkpoint.memory import MemorySaver
 from langgraph.graph import END, START, StateGraph
 from langgraph.graph.message import add_messages
@@ -26,9 +26,12 @@ from langgraph.prebuilt import ToolNode
 
 import coach
 
-OLLAMA_BASE = "http://localhost:11434/v1"
+OLLAMA_BASE = "http://localhost:11434"
 THREAD_ID = "default"
-STOCKFISH = os.environ.get("STOCKFISH_PATH")
+
+
+def _sf() -> str | None:
+    return coach.find_stockfish()
 
 # Shared board/game context, also read by app.py for the web UI.
 CTX: dict = {
@@ -36,6 +39,7 @@ CTX: dict = {
     "game": None,   # {"sans": [...], "fens": [...], "headers": {...}}
     "ply": 0,       # index into game["fens"]; None when position set manually
     "stack": [],    # fens for undo of manual/play_move pushes
+    "demo": None,   # fens to animate once (set by play_line, popped by snapshot)
 }
 
 
@@ -55,11 +59,14 @@ def load_pgn_text(pgn_text: str) -> dict:
     board = game.board()
     fens = [board.fen()]
     sans = []
+    ucis = []
     for move in game.mainline_moves():
         sans.append(board.san(move))
+        ucis.append(move.uci())
         board.push(move)
         fens.append(board.fen())
-    CTX["game"] = {"sans": sans, "fens": fens, "headers": headers}
+    CTX["game"] = {"sans": sans, "fens": fens, "headers": headers,
+                   "ucis": ucis, "opening": coach.detect_opening(ucis)}
     CTX["fen"] = fens[-1]
     CTX["ply"] = len(sans)
     CTX["stack"] = []
@@ -68,10 +75,12 @@ def load_pgn_text(pgn_text: str) -> dict:
 
 def game_snapshot() -> dict:
     g = CTX["game"]
-    if not g:
-        return {"fen": CTX["fen"], "ply": None, "sans": [], "fens": []}
-    return {"fen": CTX["fen"], "ply": CTX["ply"], "sans": g["sans"],
-            "fens": g["fens"], "headers": g["headers"]}
+    snap = {"fen": CTX["fen"], "ply": CTX["ply"], "manual": CTX["ply"] is None,
+            "demo": CTX.pop("demo", None)}
+    if g:
+        snap.update({"sans": g["sans"], "fens": g["fens"],
+                     "headers": g["headers"], "opening": g.get("opening")})
+    return snap
 
 
 # ---------------------------------------------------------------- tools
@@ -84,9 +93,12 @@ def analyze_position(movetime_ms: int = 2000) -> str:
     (material, hanging pieces, king safety, pawn structure). Use this before
     explaining why a position is good or bad.
     """
+    sf = _sf()
+    if not sf:
+        return "Stockfish engine not found — cannot analyze."
     board = _current_board()
     facts = coach.gather_facts(board)
-    lines = coach.analyze(board, STOCKFISH, int(movetime_ms))
+    lines = coach.analyze(board, sf, int(movetime_ms))
     out = [f"Position (FEN): {board.fen()}",
            f"Side to move: {'White' if board.turn else 'Black'}", ""]
     out.append("Facts:")
@@ -150,6 +162,88 @@ def goto_ply(ply: int) -> str:
             f"FEN: {CTX['fen']}")
 
 
+def _eval_one(board: chess.Board, engine, movetime_ms: int) -> float:
+    info = engine.analyse(board, chess.engine.Limit(time=movetime_ms / 1000))
+    s = info["score"].white()
+    if s.is_mate():
+        return 10.0 if s.score() > 0 else -10.0
+    return (s.score() or 0) / 100.0
+
+
+def _game_evals(game: dict, lo: int, hi: int, movetime_ms: int) -> dict[int, float]:
+    """Engine eval (pawns, + favors White) of fens[i] for i in [lo, hi]."""
+    import chess.engine
+    sf = _sf()
+    if not sf:
+        raise RuntimeError("Stockfish engine not found")
+    evals = {}
+    with chess.engine.SimpleEngine.popen_uci(sf) as engine:
+        for i in range(lo, hi + 1):
+            evals[i] = _eval_one(chess.Board(game["fens"][i]), engine, movetime_ms)
+    return evals
+
+
+def _swing_class(swing: float) -> str:
+    a = abs(swing)
+    if a >= 2.5:
+        return "BLUNDER"
+    if a >= 1.0:
+        return "mistake"
+    if a >= 0.4:
+        return "inaccuracy"
+    return "ok"
+
+
+def _move_swings(game: dict, evals: dict[int, float], first: int,
+                 last: int) -> list[dict]:
+    """Per-full-move eval swings. Each entry: ply to jump to, san, delta, cls."""
+    swings = []
+    for m in range(first, last + 1):
+        wp, bp = 2 * m - 2, 2 * m - 1
+        w_san = game["sans"][wp] if wp < len(game["sans"]) else "—"
+        b_san = game["sans"][bp] if bp < len(game["sans"]) else "—"
+        w_swing = (evals[wp + 1] - evals[wp]) if wp in evals and wp + 1 in evals else 0.0
+        b_swing = (evals[bp + 1] - evals[bp]) if bp in evals and bp + 1 in evals else 0.0
+        if abs(w_swing) >= 0.4:
+            swings.append({"ply": wp + 1, "move_no": m, "side": "w",
+                           "san": w_san, "delta": w_swing,
+                           "eval_before": evals.get(wp), "eval_after": evals.get(wp + 1),
+                           "cls": _swing_class(w_swing)})
+        if abs(b_swing) >= 0.4:
+            swings.append({"ply": bp + 1, "move_no": m, "side": "b",
+                           "san": b_san, "delta": b_swing,
+                           "eval_before": evals.get(bp), "eval_after": evals.get(bp + 1),
+                           "cls": _swing_class(b_swing)})
+    swings.sort(key=lambda s: -abs(s["delta"]))
+    return swings
+
+
+def review_game(first_move: int, last_move: int, movetime_ms: int = 250) -> dict:
+    """Structured game review for the API: evals per position + swings."""
+    g = CTX["game"]
+    if not g:
+        return {"error": "No PGN game is loaded."}
+    total = (len(g["sans"]) + 1) // 2
+    first = max(1, int(first_move))
+    last = min(int(last_move) or total, total)
+    if last - first > 50:
+        last = first + 50
+    if first > last:
+        return {"error": f"Invalid range: game only has {total} full moves."}
+    lo, hi = 2 * (first - 1), min(2 * last, len(g["fens"]) - 1)
+    try:
+        evals = _game_evals(g, lo, hi, int(movetime_ms))
+    except Exception as e:
+        return {"error": str(e)}
+    swings = _move_swings(g, evals, first, last)
+    return {
+        "first": first, "last": last, "total_moves": total,
+        "opening": g.get("opening"),
+        "evals": [[i, round(evals[i], 2)] for i in sorted(evals)],
+        "swings": swings,
+    }
+
+
 @tool
 def review_moves(first_move: int, last_move: int, movetime_ms: int = 400) -> str:
     """Review a range of full moves (White's move numbers) in the loaded game.
@@ -158,72 +252,44 @@ def review_moves(first_move: int, last_move: int, movetime_ms: int = 400) -> str
     swing after each move — this surfaces blunders, mistakes, and inaccuracies.
     Example: review_moves(1, 15) reviews moves 1 through 15 for both sides.
     """
-    import chess.engine
     g = CTX["game"]
     if not g:
         return "No PGN game is loaded."
+    total = (len(g["sans"]) + 1) // 2
     first = max(1, int(first_move))
-    last = min(int(last_move), (len(g["sans"]) + 1) // 2)
+    last = min(int(last_move), total)
     if first > last:
-        return f"Invalid range: game only has {(len(g['sans'])+1)//2} full moves."
-    if last - first > 30:
+        return f"Invalid range: game only has {total} full moves."
+    capped = last - first > 30
+    if capped:
         last = first + 30
-        note = " (range capped at 30 moves)"
-    else:
-        note = ""
+    lo, hi = 2 * (first - 1), min(2 * last, len(g["fens"]) - 1)
 
-    # fens[i] = position before half-move i (0-based). Position before
-    # White's m-th move = fens[2*(m-1)]; after Black's m-th reply = fens[2m].
-    lo, hi = 2 * (first - 1), 2 * last
-    hi = min(hi, len(g["fens"]) - 1)
-
-    evals = {}
-    with chess.engine.SimpleEngine.popen_uci(STOCKFISH) as engine:
-        for i in range(lo, hi + 1):
-            info = engine.analyse(chess.Board(g["fens"][i]),
-                                  chess.engine.Limit(time=int(movetime_ms) / 1000))
-            s = info["score"].white()
-            if s.is_mate():
-                evals[i] = 10.0 if s.score() > 0 else -10.0
-            else:
-                evals[i] = (s.score() or 0) / 100.0
-
-    def cls(swing: float) -> str:
-        a = abs(swing)
-        if a >= 2.5:
-            return "BLUNDER"
-        if a >= 1.0:
-            return "mistake"
-        if a >= 0.4:
-            return "inaccuracy"
-        return "ok"
+    try:
+        evals = _game_evals(g, lo, hi, int(movetime_ms))
+    except Exception as e:
+        return f"review_moves failed: {e}"
 
     lines = [f"Review of moves {first}–{last} (eval in pawns, + favors White):", ""]
-    worst = []
+    swings = _move_swings(g, evals, first, last)
     for m in range(first, last + 1):
-        wp, bp = 2 * m - 2, 2 * m - 1   # fens idx: before W, after W/before B
-        we = evals.get(2 * m - 1, evals.get(wp))
-        be = evals.get(min(2 * m, hi))
+        wp, bp = 2 * m - 2, 2 * m - 1
         w_san = g["sans"][wp] if wp < len(g["sans"]) else "—"
         b_san = g["sans"][bp] if bp < len(g["sans"]) else "—"
-        w_swing = (evals.get(wp + 1, we) - evals[wp]) if wp in evals else 0.0
-        b_swing = (evals.get(bp + 1, be) - evals[bp]) if bp in evals and bp + 1 in evals else 0.0
-        w_cls, b_cls = cls(w_swing), cls(b_swing)
-        if abs(w_swing) >= 0.4:
-            worst.append((abs(w_swing), f"{m}. {w_san} {w_cls} ({w_swing:+.1f})"))
-        if abs(b_swing) >= 0.4:
-            worst.append((abs(b_swing), f"{m}...{b_san} {b_cls} ({b_swing:+.1f})"))
+        w_cls = next((s["cls"] for s in swings if s["ply"] == wp + 1), "ok")
+        b_cls = next((s["cls"] for s in swings if s["ply"] == bp + 1), "ok")
         flag = "" if w_cls == b_cls == "ok" else f"  << W:{w_cls} B:{b_cls}"
         lines.append(f"{m}. {w_san} {b_san}   eval {evals.get(min(2*m,hi),0):+.1f}{flag}")
     lines.append("")
-    if worst:
-        worst.sort(reverse=True)
+    if swings:
         lines.append("Biggest swings:")
-        lines += [f"- {t}" for _, t in worst[:8]]
+        for s in swings[:8]:
+            label = f"{s['move_no']}. {s['san']}" if s["side"] == "w" else f"{s['move_no']}...{s['san']}"
+            lines.append(f"- {label} {s['cls']} ({s['delta']:+.1f})")
     else:
         lines.append("No significant eval swings in this range.")
-    if note:
-        lines.append(note)
+    if capped:
+        lines.append("(range capped at 30 moves)")
     return "\n".join(lines)
 
 
@@ -261,6 +327,52 @@ def play_move(move: str) -> str:
 
 
 @tool
+def play_line(moves: str) -> str:
+    """Play a whole line of moves on the board to demonstrate it visually.
+
+    Accepts space- or comma-separated SAN ("Nf3 Nxe5 Bxe5") or UCI
+    ("g1f3 e5d5") moves, up to 16 plies. The user's board animates through
+    every position. Afterwards call undo_move() repeatedly, set_fen, or
+    goto_ply to return the board to the real position.
+    """
+    board = _current_board()
+    tokens = [t for t in re.split(r"[\s,]+", moves.strip()) if t]
+    if not tokens:
+        return "No moves given."
+    played, demo_fens = [], []
+    for tok in tokens[:16]:
+        m = None
+        try:
+            m = board.parse_san(tok)
+        except ValueError:
+            try:
+                cand = chess.Move.from_uci(tok)
+                if cand in board.legal_moves:
+                    m = cand
+            except ValueError:
+                pass
+        if m is None:
+            break
+        san = board.san(m)
+        CTX["stack"].append(CTX["fen"])
+        board.push(m)
+        played.append(san)
+        demo_fens.append(board.fen())
+    if not played:
+        return f"Could not parse any legal moves from '{moves}'."
+    CTX["fen"] = board.fen()
+    CTX["ply"] = None
+    CTX["demo"] = demo_fens
+    status = ""
+    if board.is_checkmate():
+        status = " Checkmate!"
+    elif board.is_check():
+        status = " (check)"
+    return (f"Played {len(played)} moves: {' '.join(played)}.{status} "
+            f"Board is now on the demonstration line — restore it when done explaining.")
+
+
+@tool
 def undo_move() -> str:
     """Undo the last move played with play_move (or manually on the board)."""
     if not CTX["stack"]:
@@ -285,7 +397,8 @@ def show_board() -> str:
     return str(board) + "\n" + " | ".join(status) + f"\nFEN: {board.fen()}"
 
 
-TOOLS = [analyze_position, load_pgn, goto_ply, review_moves, show_board]
+TOOLS = [analyze_position, load_pgn, set_fen, goto_ply, review_moves,
+         play_move, play_line, undo_move, show_board]
 
 
 # ---------------------------------------------------------------- graph
@@ -301,8 +414,10 @@ def _system_prompt() -> str:
         movetext = " ".join(g["sans"])
         if len(movetext) > 3000:
             movetext = movetext[:3000] + " …"
+        opening = g.get("opening") or "unknown"
         game_info = (f"{h.get('White','?')} vs {h.get('Black','?')} "
                      f"({h.get('Result','?')}), {len(g['sans'])} half-moves.\n"
+                     f"Opening: {opening}\n"
                      f"Moves: {movetext}\nViewing ply {CTX['ply']} of {len(g['fens'])-1}")
     else:
         game_info = "none loaded"
@@ -328,9 +443,14 @@ Rules:
   tell the user it may take a moment, then summarize the biggest swings.
 - The board automatically follows your goto_ply/load_pgn/set_fen calls, so
   navigate as you explain — the user sees each position you mention.
-- You CANNOT move pieces — the user moves them manually. Your board tools are
-  read/navigate only: goto_ply jumps through the loaded game, show_board
-  displays the position. Explain moves in words; do not claim to play them.
+- You CAN move pieces to demonstrate: use play_move("Nf3") (SAN or UCI) for a
+  single move, or play_line("Nf3 Nxe5 Bxe5") to animate a whole variation —
+  the user watches the board move through every position. When showing a
+  line, play it, explain it, then undo every move you played (or set_fen
+  back to the original position) so the board returns to the real game.
+  NEVER leave the board sitting on a demonstration position when you finish.
+- The user can also move pieces manually at any time; their moves become the
+  current board position.
 - Only discuss moves that actually appear in the loaded game above (or in
   tool results). NEVER invent moves, variations, or games — if the user asks
   about moves not in the PGN, say so.
@@ -339,6 +459,9 @@ Rules:
 - If no game is loaded and the user asks about "the game", ask them to upload a PGN.
 - NEVER write tool calls, JSON, or code in your reply text — invoke tools
   silently through the tool mechanism only.
+- NEVER paste FEN strings, UCI moves, ply numbers, or raw tool output into
+  your reply. Describe positions in plain language (e.g., "after Black's
+  5th move ...d6") — the user sees the board move, they don't need the data.
 - Keep replies conversational and under ~200 words unless asked for depth.
 - When the user uploads a PGN via the UI, it is auto-loaded; use goto_ply to
   revisit positions and analyze_position to explain them.
@@ -410,8 +533,9 @@ _graphs: dict[str, tuple] = {}
 def get_graph(model: str):
     """Return (compiled_graph, bound_llm) for a model, building on first use."""
     if model not in _graphs:
-        llm = ChatOpenAI(model=model, base_url=OLLAMA_BASE, api_key="ollama",
-                         temperature=0.3).bind_tools(TOOLS)
+        llm = ChatOllama(model=model, base_url=OLLAMA_BASE, temperature=0.3,
+                         reasoning=False, num_ctx=4096,
+                         keep_alive="30m").bind_tools(TOOLS)
         g = StateGraph(CoachState)
         g.add_node("agent", _agent_node)
         g.add_node("tools", ToolNode(TOOLS))
@@ -433,25 +557,32 @@ _REVIEW_WORDS = re.compile(
 
 def _range_match(message: str):
     """Return (first_move, last_move) if the message asks to review a range."""
-    if not _REVIEW_WORDS.search(message):
-        return None
     g = CTX["game"]
     total = (len(g["sans"]) + 1) // 2 if g else 0
 
     def clamp(n):
         return max(1, min(int(n), total)) if total else int(n)
 
-    m = re.search(r"\bfirst\s+(\d+)\s+moves?\b", message, re.I)
-    if m:
-        return 1, clamp(m.group(1))
-    m = re.search(r"\blast\s+(\d+)\s+moves?\b", message, re.I)
-    if m and total:
-        return max(1, total - int(m.group(1)) + 1), total
-    m = re.search(r"\bmoves?\s+(\d+)\s*(?:to|through|–|—|-)\s*(\d+)\b",
-                  message, re.I)
-    if m:
-        a, b = clamp(m.group(1)), clamp(m.group(2))
-        return (a, b) if a <= b else (b, a)
+    if _REVIEW_WORDS.search(message):
+        m = re.search(r"\bfirst\s+(\d+)\s+moves?\b", message, re.I)
+        if m:
+            return 1, clamp(m.group(1))
+        m = re.search(r"\blast\s+(\d+)\s+moves?\b", message, re.I)
+        if m and total:
+            return max(1, total - int(m.group(1)) + 1), total
+        m = re.search(r"\bmoves?\s+(\d+)\s*(?:to|through|–|—|-)\s*(\d+)\b",
+                      message, re.I)
+        if m:
+            a, b = clamp(m.group(1)), clamp(m.group(2))
+            return (a, b) if a <= b else (b, a)
+
+    # whole-game / from-the-start requests — no review keyword needed
+    if total and re.search(
+            r"\b(?:from|start(?:ing)?|begin(?:ning)?)\s+(?:at\s+)?"
+            r"(?:the\s+)?(?:first|1st|beginning|start)\b"
+            r"|\b(?:whole|entire|full|all)\s+(?:of\s+)?(?:the\s+)?"
+            r"(?:game|match)\b", message, re.I):
+        return 1, total
     return None
 
 

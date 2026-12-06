@@ -52,6 +52,22 @@
   #moves .mv.cur { background:var(--accent); color:#fff; }
   #moves .num { color:#888; }
   #status { font-size:.8rem; color:#999; min-height:1em; }
+  #boardwrap { position:relative; width:max-content; }
+  #arrowlayer { position:absolute; inset:0; width:100%; height:100%;
+                pointer-events:none; }
+  #review { background:#2a2a2a; border:1px solid #444; border-radius:8px;
+            padding:10px; font-size:.8rem; }
+  #review .rvtitle { color:#9ecbff; margin-bottom:6px; }
+  #swings { display:flex; flex-direction:column; gap:3px; max-height:150px;
+            overflow-y:auto; margin-top:6px; }
+  .swing { text-align:left; background:#333; color:#ddd; border:1px solid #555;
+           border-radius:5px; padding:3px 8px; cursor:pointer; font-size:.78rem;
+           font-family:monospace; }
+  .swing:hover { background:#444; }
+  .swing.blunder { border-color:#a33; color:#ff9a9a; }
+  .swing.mistake { border-color:#a80; color:#ffcf8a; }
+  .swing.inaccuracy { border-color:#aa6; color:#e8e08a; }
+  #coachBtn.on { background:var(--accent); color:#fff; }
 
   /* right: chat */
   #chatcol { flex:1 1 0; min-width:340px; height:100%; max-height:100%;
@@ -85,6 +101,7 @@
 <header>
   <h1>♞ Chess Coach</h1>
   <select id="model"></select>
+  <button class="small" id="coachBtn" title="Coach mode: feedback after each of your moves">Coach</button>
   <button class="small" id="voiceBtn" title="Toggle voice">🔊</button>
   <button class="small" id="resetBtn">New chat</button>
 </header>
@@ -92,7 +109,8 @@
   <div id="left">
     <div id="boardrow">
       <div id="evalbar"><div id="evalfill"></div><div id="evaltext">–</div></div>
-      <div id="board"></div>
+      <div id="boardwrap"><div id="board"></div>
+        <svg id="arrowlayer" viewBox="0 0 454 454" preserveAspectRatio="none"></svg></div>
     </div>
     <div id="controls">
       <button id="toStart">|◀</button>
@@ -100,10 +118,17 @@
       <button id="nextBtn">▶</button>
       <button id="toEnd">▶|</button>
       <button id="flipBtn">Flip</button>
+      <button id="hintBtn" title="Show engine's best move">💡</button>
       <button id="undoBtn" title="Undo move">⟲</button>
     </div>
     <div id="status">Start position — White to move · click pieces to move</div>
     <div id="moves"><span class="num">Upload a PGN to browse moves, or ask the coach.</span></div>
+    <div id="review" style="display:none">
+      <div class="rvtitle" id="rvtitle">Game review</div>
+      <svg id="evalchart" viewBox="0 0 460 70" preserveAspectRatio="none"
+           style="width:100%;height:70px;display:block"></svg>
+      <div id="swings"></div>
+    </div>
   </div>
 
   <div id="chatcol">
@@ -130,11 +155,15 @@ const PIECE_FILES = {k:"K",q:"Q",r:"R",b:"B",n:"N",p:"P"};
 const FILES = "abcdefgh";
 let flipped = false;
 let boardFen = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1";
-let game = null;          // {sans:[], fens:[], headers:{}}
+let game = null;          // {sans:[], fens:[], headers:{}, opening}
 let plyIdx = 0;           // index into game.fens; null-ish when no game
-let currentModel = "qwen3:14b";
+let manualPos = false;    // board diverged from the loaded game (user/agent moves)
+let currentModel = "qwen3:8b";
 let currentGrid = null;   // parsed board for click handling
 let selSq = null, legalMap = null;
+let curArrow = null;      // hint arrow uci to redraw
+let isBusy = false;
+let reviewedKey = null;   // game signature already auto-reviewed
 
 const boardEl = document.getElementById("board");
 const chatEl = document.getElementById("chat");
@@ -189,6 +218,7 @@ function renderBoard(fen) {
     sq.addEventListener("click", () => onSquareClick(sqName));
     boardEl.appendChild(sq);
   }
+  if (curArrow) drawArrow(curArrow);
   refreshEval();
 }
 
@@ -224,6 +254,43 @@ function renderEval(d) {
   bar.classList.toggle("mate", mate);
 }
 
+// ---------- hint arrow ----------
+function squareCenter(name) {
+  const fi = FILES.indexOf(name[0]), ri = 8 - +name[1];
+  const dc = flipped ? 7-fi : fi, dr = flipped ? 7-ri : ri;
+  return [31 + 56*dc, 31 + 56*dr];   // +3px board border, 28px half-square
+}
+function drawArrow(uci) {
+  curArrow = uci;
+  const layer = document.getElementById("arrowlayer");
+  const [x1,y1] = squareCenter(uci.slice(0,2));
+  const [x2,y2] = squareCenter(uci.slice(2,4));
+  const dx=x2-x1, dy=y2-y1, len=Math.hypot(dx,dy)||1;
+  const ux=dx/len, uy=dy/len;
+  layer.innerHTML =
+    `<defs><marker id="ah" markerWidth="8" markerHeight="8" refX="6" refY="3" orient="auto">`+
+    `<path d="M0,0 L6,3 L0,6 Z" fill="#4a9eff"/></marker></defs>`+
+    `<line x1="${(x1+ux*16).toFixed(1)}" y1="${(y1+uy*16).toFixed(1)}" `+
+    `x2="${(x2-ux*12).toFixed(1)}" y2="${(y2-uy*12).toFixed(1)}" `+
+    `stroke="#4a9eff" stroke-width="7" stroke-linecap="round" opacity="0.85" marker-end="url(#ah)"/>`;
+}
+function clearArrow() {
+  curArrow = null;
+  document.getElementById("arrowlayer").innerHTML = "";
+}
+document.getElementById("hintBtn").onclick = async () => {
+  try {
+    const d = await (await fetch(`/api/hint?fen=${encodeURIComponent(boardFen)}&movetime=400`)).json();
+    if (d.uci) {
+      drawArrow(d.uci);
+      const ev = d.mate != null ? `M${Math.abs(d.mate)}` : `${(d.cp/100).toFixed(1)}`;
+      statusEl.textContent = `Hint: ${d.san} (${ev}) — try it yourself first!`;
+    } else {
+      document.getElementById("err").textContent = d.detail || "No hint available";
+    }
+  } catch(e) { document.getElementById("err").textContent = "Hint failed: " + e.message; }
+};
+
 // ---------- click-to-move ----------
 function turnColor() { return boardFen.split(" ")[1] === "w" ? "w" : "b"; }
 function pieceAt(name) {
@@ -232,6 +299,7 @@ function pieceAt(name) {
 }
 
 async function onSquareClick(name) {
+  if (isBusy) return;   // don't let clicks race the agent's demo moves
   const pc = pieceAt(name);
   // clicking own piece (or empty with no selection) → select/deselect
   if (!legalMap || (pc && pc.color === turnColor() && name !== selSq)) {
@@ -257,17 +325,19 @@ async function doMove(uci) {
   const d = await r.json();
   if (!r.ok) { document.getElementById("err").textContent = d.detail || "Move failed"; return; }
   boardFen = d.fen;
-  selSq = null; legalMap = null;
+  manualPos = true;
+  selSq = null; legalMap = null; clearArrow();
   renderBoard(boardFen); updateNav();
   const extra = d.status === "ok" ? "" : ` (${d.status})`;
   statusEl.textContent = `${d.san}${extra} — ${boardFen.split(" ")[1]==="w"?"White":"Black"} to move`;
+  if (coachMode) send(`[coach mode] I just played ${d.san}. Use analyze_position and give brief feedback on whether it was a good move.`, {echo:false});
 }
 
 document.getElementById("undoBtn").onclick = async () => {
   const r = await fetch("/api/undo", {method:"POST"});
   const d = await r.json();
   if (!r.ok) { document.getElementById("err").textContent = d.detail || "Nothing to undo"; return; }
-  boardFen = d.fen; selSq = null; legalMap = null;
+  boardFen = d.fen; manualPos = !!d.manual; selSq = null; legalMap = null; clearArrow();
   renderBoard(boardFen); updateNav();
 };
 
@@ -279,6 +349,10 @@ function updateNav() {
   document.getElementById("toEnd").disabled = !has || plyIdx>=game.sans.length;
   renderMoves();
   const who = boardFen.split(" ")[1]==="w" ? "White" : "Black";
+  if (manualPos) {
+    statusEl.textContent = `${who} to move — custom position`;
+    return;
+  }
   if (has && plyIdx>0) {
     const n = Math.ceil(plyIdx/2);
     const side = plyIdx%2===1 ? "White" : "Black";
@@ -311,8 +385,10 @@ function renderMoves() {
 
 function gotoPly(n) {
   if (!game) return;
+  manualPos = false;
   plyIdx = Math.max(0, Math.min(n, game.sans.length));
   boardFen = game.fens[plyIdx];
+  selSq = null; legalMap = null; clearArrow();
   renderBoard(boardFen); updateNav();
 }
 
@@ -335,6 +411,7 @@ function addMsg(role, text, isHtml) {
 let currentAbort = null;
 
 function setBusy(b) {
+  isBusy = b;
   document.getElementById("thinking").style.display = b ? "block" : "none";
   document.getElementById("sendBtn").disabled = b;
   document.getElementById("msgInput").disabled = b;
@@ -344,11 +421,17 @@ document.getElementById("stopBtn").onclick = () => {
   if (currentAbort) currentAbort.abort();
 };
 
-async function send(text) {
+function stripThink(t) {
+  return t.replace(/<think>[\s\S]*?<\/think>/gi, "")
+          .replace(/<think>[\s\S]*$/i, "");
+}
+
+async function send(text, opts) {
+  opts = opts || {};
   text = (text || document.getElementById("msgInput").value).trim();
   if (!text) return;
   document.getElementById("msgInput").value = "";
-  addMsg("user", text);
+  if (opts.echo !== false) addMsg("user", text);
   setBusy(true); document.getElementById("err").textContent = "";
   const bubble = addMsg("assistant", "");
   const thinkEl = document.getElementById("thinking");
@@ -365,7 +448,7 @@ async function send(text) {
     }
     const reader = r.body.getReader();
     const dec = new TextDecoder();
-    let buf = "";
+    let buf = "", rawText = "";
     for (;;) {
       const {done, value} = await reader.read();
       if (done) break;
@@ -378,7 +461,8 @@ async function send(text) {
           let ev;
           try { ev = JSON.parse(line.slice(6)); } catch { continue; }
           if (ev.type === "token") {
-            bubble.textContent += ev.text;
+            rawText += ev.text;
+            bubble.textContent = stripThink(rawText);
             chatEl.scrollTop = chatEl.scrollHeight;
           } else if (ev.type === "tool") {
             thinkEl.textContent = `Using tool: ${ev.name}…`;
@@ -392,12 +476,12 @@ async function send(text) {
         }
       }
     }
-    if (!bubble.textContent.trim()) bubble.textContent = "(no response)";
-    // strip degenerate fenced-json blocks the small model sometimes emits
-    bubble.textContent = bubble.textContent
+    // strip think blocks + degenerate fenced-json the small model emits
+    let finalText = stripThink(rawText)
       .replace(/```json[\s\S]*?```/g, "")
       .replace(/```[\s\S]*?```/g, "")
-      .trim() || bubble.textContent;
+      .trim();
+    bubble.textContent = finalText || bubble.textContent.trim() || "(no response)";
     speak(bubble.textContent);
   } catch(e) {
     if (e.name === "AbortError") {
@@ -415,15 +499,94 @@ async function send(text) {
 
 function applySnap(d) {
   // board/game context returned by the agent
-  if (d.sans && d.sans.length) {
-    game = {sans:d.sans, fens:d.fens, headers:d.headers||{}};
+  manualPos = !!d.manual;
+  if (d.manual) {
+    boardFen = d.fen;   // user/agent moved off the loaded game — keep it browsable
+  } else if (d.sans && d.sans.length) {
+    game = {sans:d.sans, fens:d.fens, headers:d.headers||{}, opening:d.opening};
     plyIdx = Math.min(d.ply ?? d.sans.length, game.sans.length);
     boardFen = game.fens[plyIdx];
   } else if (d.fen) {
     boardFen = d.fen;
     game = null; plyIdx = 0;
   }
+  clearArrow();
+  if (d.demo && d.demo.length) {
+    demoAnim(d.demo, d.fen);   // agent played a line — animate through it
+  } else {
+    renderBoard(boardFen); updateNav();
+  }
+  maybeAutoReview(d);
+}
+
+async function demoAnim(fens, finalFen) {
+  for (const f of fens) {
+    boardFen = f; manualPos = true;
+    selSq = null; legalMap = null;
+    renderBoard(f); updateNav();
+    await new Promise(r => setTimeout(r, 600));
+  }
+  boardFen = finalFen || fens[fens.length-1];
   renderBoard(boardFen); updateNav();
+}
+
+// ---------- game review (eval chart + critical moments) ----------
+function maybeAutoReview(d) {
+  if (d.manual || !d.sans || !d.sans.length) return;
+  const key = d.fens[0] + "|" + d.sans.length;
+  if (key === reviewedKey) return;
+  reviewedKey = key;
+  loadReview();
+}
+
+async function loadReview() {
+  const rv = document.getElementById("review");
+  rv.style.display = "block";
+  document.getElementById("rvtitle").textContent = "Analyzing game…";
+  document.getElementById("swings").innerHTML = "";
+  document.getElementById("evalchart").innerHTML = "";
+  try {
+    const r = await fetch("/api/review?first=1&last=0&movetime=200");
+    const d = await r.json();
+    if (!r.ok) throw new Error(d.detail || r.statusText);
+    renderReview(d);
+  } catch(e) {
+    rv.style.display = "none";
+    document.getElementById("err").textContent = "Review failed: " + e.message;
+  }
+}
+
+function renderReview(d) {
+  const cap = d.last < d.total_moves ? ` of ${d.total_moves}` : "";
+  document.getElementById("rvtitle").textContent =
+    `Review: ${d.opening || "unknown opening"} — moves ${d.first}–${d.last}${cap}`;
+  const evals = d.evals || [];
+  if (evals.length > 1) {
+    const W = 460, H = 70, maxPly = evals[evals.length-1][0] || 1;
+    const pts = evals.map(([ply,e]) => {
+      const x = 8 + (ply/maxPly)*(W-16);
+      const y = H/2 - Math.max(-8,Math.min(8,e))/8*(H/2-6);
+      return `${x.toFixed(1)},${y.toFixed(1)}`;
+    }).join(" ");
+    document.getElementById("evalchart").innerHTML =
+      `<svg viewBox="0 0 ${W} ${H}" preserveAspectRatio="none" style="width:100%;height:70px;display:block">`+
+      `<line x1="8" y1="${H/2}" x2="${W-8}" y2="${H/2}" stroke="#555" stroke-width="1"/>`+
+      `<polyline points="${pts}" fill="none" stroke="#4a9eff" stroke-width="2"/></svg>`;
+  }
+  const sw = document.getElementById("swings");
+  sw.innerHTML = "";
+  if (!d.swings || !d.swings.length) {
+    sw.innerHTML = '<span class="num">No significant eval swings — clean game!</span>';
+    return;
+  }
+  for (const s of d.swings.slice(0, 12)) {
+    const b = document.createElement("button");
+    b.className = "swing " + s.cls.toLowerCase();
+    const label = s.side === "w" ? `${s.move_no}. ${s.san}` : `${s.move_no}...${s.san}`;
+    b.textContent = `${label} ${s.cls} (${s.delta >= 0 ? "+" : ""}${s.delta.toFixed(1)})`;
+    b.onclick = () => gotoPly(s.ply);
+    sw.appendChild(b);
+  }
 }
 
 document.getElementById("sendBtn").onclick = () => send();
@@ -442,13 +605,27 @@ document.getElementById("pgnFile").addEventListener("change", async e => {
     const r = await fetch("/api/pgn", {method:"POST", body:fd});
     const d = await r.json();
     if (!r.ok) throw new Error(d.detail || r.statusText);
-    game = {sans:d.sans, fens:d.fens, headers:d.headers||{}};
-    plyIdx = d.ply; boardFen = d.fen;
+    game = {sans:d.sans, fens:d.fens, headers:d.headers||{}, opening:d.opening};
+    plyIdx = d.ply; boardFen = d.fen; manualPos = false;
+    reviewedKey = d.fens[0] + "|" + d.sans.length;
     renderBoard(boardFen); updateNav();
-    addMsg("system", `📄 Loaded: ${d.summary}. Board is at the final position — use ◀ ▶ to browse, or ask me about any move.`);
+    addMsg("system", `📄 Loaded: ${d.summary}${d.opening ? ` — ${d.opening}` : ""}. Board is at the final position — use ◀ ▶ to browse, or ask me about any move.`);
+    loadReview();
   } catch(err) { document.getElementById("err").textContent = "Upload failed: " + err.message; }
   e.target.value = "";
 });
+
+// ---------- coach mode ----------
+let coachMode = localStorage.getItem("coachMode") === "on";
+const coachBtn = document.getElementById("coachBtn");
+function paintCoach() { coachBtn.classList.toggle("on", coachMode); coachBtn.style.opacity = coachMode ? "1" : ".6"; }
+coachBtn.onclick = () => {
+  coachMode = !coachMode;
+  localStorage.setItem("coachMode", coachMode ? "on" : "off");
+  paintCoach();
+  if (coachMode) addMsg("system", "Coach mode on — I'll comment after each move you play.");
+};
+paintCoach();
 
 // ---------- voice ----------
 let voiceOn = localStorage.getItem("coachVoice") !== "off";
@@ -480,7 +657,7 @@ document.addEventListener("click", () => speechSynthesis.getVoices(), {once:true
 // ---------- model + reset ----------
 fetch("/api/models").then(r=>r.json()).then(d => {
   const sel = document.getElementById("model"); sel.innerHTML = "";
-  (d.models.length ? d.models : ["qwen2.5:3b"]).forEach(m => {
+  (d.models.length ? d.models : ["qwen3:8b"]).forEach(m => {
     const o = document.createElement("option"); o.value=o.textContent=m; sel.appendChild(o);
   });
   currentModel = sel.value;

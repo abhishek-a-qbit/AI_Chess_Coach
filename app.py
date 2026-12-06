@@ -75,7 +75,7 @@ async def chat_endpoint(body: ChatIn):
             # can't be trusted to pick the right tool. The LLM only summarizes.
             yield _sse({"type": "tool", "name": "review_moves"})
             try:
-                out = agent.review_moves.func(rng[0], rng[1], 400)
+                out = agent.review_moves.func(rng[0], rng[1], 250)
             except Exception as e:
                 out = f"review_moves failed: {e}"
             content = (f"[System directive: review_moves(first_move={rng[0]}, "
@@ -124,6 +124,7 @@ def upload_pgn(pgn_file: UploadFile | None = File(None),
     h = game["headers"]
     return {
         "headers": h,
+        "opening": game.get("opening"),
         "sans": game["sans"],
         "fens": game["fens"],
         "ply": len(game["sans"]),
@@ -135,6 +136,38 @@ def upload_pgn(pgn_file: UploadFile | None = File(None),
 @app.get("/api/state")
 def state():
     return agent.game_snapshot()
+
+
+@app.get("/api/review")
+def review(first: int = 1, last: int = 0, movetime: int = 250):
+    """Structured game review: evals per position + classified eval swings."""
+    out = agent.review_game(first, last, movetime)
+    if "error" in out:
+        raise HTTPException(400, out["error"])
+    return out
+
+
+@app.get("/api/hint")
+def hint(fen: str, movetime: int = 400):
+    """Engine's best move for a position: {uci, san, cp, mate}."""
+    import chess.engine
+    try:
+        board = chess.Board(fen)
+    except ValueError as e:
+        raise HTTPException(400, f"Invalid FEN: {e}")
+    sf = coach.find_stockfish()
+    if not sf:
+        raise HTTPException(400, "Stockfish not found")
+    with chess.engine.SimpleEngine.popen_uci(sf) as engine:
+        info = engine.analyse(board, chess.engine.Limit(time=movetime / 1000))
+    best = info["pv"][0] if info.get("pv") else None
+    if best is None:
+        raise HTTPException(400, "Engine returned no move")
+    s = info["score"].white()
+    mate = s.mate()
+    return {"uci": best.uci(), "san": board.san(best),
+            "cp": None if mate is not None else (s.score() or 0),
+            "mate": mate}
 
 
 @app.post("/api/reset")
@@ -202,9 +235,10 @@ def eval_position(fen: str, movetime: int = 250):
         board = chess.Board(fen)
     except ValueError as e:
         raise HTTPException(400, f"Invalid FEN: {e}")
-    if not os.environ.get("STOCKFISH_PATH"):
-        raise HTTPException(400, "STOCKFISH_PATH is not set")
-    with chess.engine.SimpleEngine.popen_uci(os.environ["STOCKFISH_PATH"]) as engine:
+    sf = coach.find_stockfish()
+    if not sf:
+        raise HTTPException(400, "Stockfish not found")
+    with chess.engine.SimpleEngine.popen_uci(sf) as engine:
         info = engine.analyse(board, chess.engine.Limit(time=movetime / 1000))
     s = info["score"].white()
     mate = s.mate()

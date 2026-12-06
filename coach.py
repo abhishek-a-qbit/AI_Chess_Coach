@@ -17,6 +17,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import shutil
 import sys
 import urllib.request
 
@@ -25,7 +26,7 @@ import chess.engine
 import chess.pgn
 
 OLLAMA_URL = "http://localhost:11434/api/generate"
-DEFAULT_MODEL = os.environ.get("COACH_MODEL", "qwen3:14b")
+DEFAULT_MODEL = os.environ.get("COACH_MODEL", "qwen3:8b")
 PIECE_NAMES = {chess.PAWN: "pawn", chess.KNIGHT: "knight", chess.BISHOP: "bishop",
                chess.ROOK: "rook", chess.QUEEN: "queen"}
 VALUES = {chess.PAWN: 1, chess.KNIGHT: 3, chess.BISHOP: 3, chess.ROOK: 5, chess.QUEEN: 9}
@@ -103,6 +104,61 @@ def pawn_structure(board: chess.Board) -> list[str]:
             names = "".join("abcdefgh"[f] for f in doubled)
             notes.append(f"{'White' if color else 'Black'} has doubled pawns on the {names} file(s)")
     return notes
+
+
+def find_stockfish() -> str | None:
+    """Locate a Stockfish binary: STOCKFISH_PATH env, PATH, or winget install."""
+    env = os.environ.get("STOCKFISH_PATH")
+    if env and os.path.exists(env):
+        return env
+    w = shutil.which("stockfish.exe" if os.name == "nt" else "stockfish")
+    if w:
+        return w
+    base = os.path.join(os.environ.get("LOCALAPPDATA", ""),
+                        "Microsoft", "WinGet", "Packages")
+    if os.path.isdir(base):
+        for d in os.listdir(base):
+            if not d.lower().startswith("stockfish"):
+                continue
+            for root, _dirs, files in os.walk(os.path.join(base, d)):
+                for f in files:
+                    if f.lower().startswith("stockfish") and f.lower().endswith(".exe"):
+                        return os.path.join(root, f)
+    return None
+
+
+# (uci move prefix, opening name) — first match wins, so keep specific lines first.
+OPENINGS: list[tuple[tuple[str, ...], str]] = [
+    (("e2e4", "e7e5", "g1f3", "b8c6", "f1b5"), "Ruy Lopez"),
+    (("e2e4", "e7e5", "g1f3", "b8c6", "f1c4"), "Italian Game"),
+    (("e2e4", "e7e5", "g1f3", "b8c6", "d2d4"), "Scotch Game"),
+    (("e2e4", "e7e5", "g1f3", "g8f6"), "Petrov's Defense"),
+    (("e2e4", "e7e5", "g1f3", "b8c6"), "Open Game"),
+    (("e2e4", "c7c5"), "Sicilian Defense"),
+    (("e2e4", "e7e6"), "French Defense"),
+    (("e2e4", "c7c6"), "Caro-Kann Defense"),
+    (("e2e4", "d7d6", "g1f3", "g7g6"), "Pirc Defense"),
+    (("e2e4", "d7d6", "g1f3", "g8f6"), "Modern Defense"),
+    (("e2e4", "d7d5"), "Scandinavian Defense"),
+    (("e2e4", "g8f6"), "Alekhine's Defense"),
+    (("d2d4", "g8f6", "c2c4", "g7g6", "b1c3", "f8g7"), "King's Indian Defense"),
+    (("d2d4", "g8f6", "c2c4", "c7c5", "d4d5"), "Benoni Defense"),
+    (("d2d4", "d7d5", "c1f4"), "London System"),
+    (("d2d4", "d7d5", "c2c4"), "Queen's Gambit"),
+    (("d2d4", "d7d5", "c2c4", "c7c6"), "Slav Defense"),
+    (("d2d4", "g8f6", "c2c4", "e7e6", "g2g3"), "Catalan Opening"),
+    (("d2d4", "f7f5"), "Dutch Defense"),
+    (("b2b4", "g7g6", "c1b2", "g8f6"), "English Opening — fianchetto/KIA setup"),
+    (("b2b4",), "English Opening"),
+]
+
+
+def detect_opening(ucis: list[str]) -> str | None:
+    """Name the opening from the game's UCI move prefix (None if unrecognized)."""
+    for prefix, name in OPENINGS:
+        if len(ucis) >= len(prefix) and tuple(ucis[:len(prefix)]) == prefix:
+            return name
+    return None
 
 
 def gather_facts(board: chess.Board) -> list[str]:
