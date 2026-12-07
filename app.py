@@ -92,6 +92,11 @@ async def chat_endpoint(body: ChatIn):
                        f"one lesson. Do NOT call tools or invent moves.]")
         agent_col = agent.opponent_setup(user_text)
         self_play = bool(agent.CTX.get("self_play"))
+        # opening setup: "play the Sicilian as black", "use the French"
+        if agent.setup_opening(user_text):
+            yield _sse({"type": "tool", "name": "setup_opening"})
+            played = agent.play_moves_san(agent.setup_opening(user_text))
+            yield _sse({"type": "state", **agent.game_snapshot()})
         move_req = (agent.wants_agent_move(user_text) or
                     (self_play and re.search(r"\b(?:self|start|begin|play)\b",
                                              user_text, re.I)))
@@ -101,12 +106,21 @@ async def chat_endpoint(body: ChatIn):
                 # It's genuinely the agent's turn — move deterministically so
                 # pieces actually move; the LLM only comments.
                 yield _sse({"type": "tool", "name": "coach_move"})
+                outs = []
                 try:
-                    out = agent.coach_move(300)
+                    outs.append(agent.coach_move(300))
                 except Exception as e:
-                    out = f"coach_move failed: {e}"
+                    outs.append(f"coach_move failed: {e}")
                 # push the new position to the board BEFORE the LLM comments
                 yield _sse({"type": "state", **agent.game_snapshot()})
+                if self_play and not agent._current_board().is_game_over():
+                    # self-play: play the reply too — one commentary per full move
+                    try:
+                        outs.append(agent.coach_move(300))
+                    except Exception as e:
+                        outs.append(f"coach_move failed: {e}")
+                    yield _sse({"type": "state", **agent.game_snapshot()})
+                out = " | ".join(outs)
                 um = agent.CTX.get("last_user_move") or {}
                 u_txt = (f" The user just played {um.get('san','?')} "
                          f"(eval {um.get('eval','?')}, their best replies "
@@ -114,15 +128,15 @@ async def chat_endpoint(body: ChatIn):
                 if self_play:
                     content = (f"[System directive: SELF-PLAY mode — you are "
                                f"commentating a game where the engine plays "
-                               f"BOTH sides. coach_move was ALREADY RUN — "
-                               f"result: {out}\nBoard now:\n"
-                               f"{agent._current_board()}\n"
-                               f"Write ~100 words of coaching commentary, "
-                               f"STARTING with the move in SAN (e.g. '7. "
-                               f"Nf3'): what it did, eval meaning, and the "
-                               f"key strategic/tactical idea. Be honest "
-                               f"about blunders — no flattery. Do NOT call "
-                               f"tools.]")
+                               f"BOTH sides. Moves just played: {out}\n"
+                               f"Board now:\n{agent._current_board()}\n"
+                               f"Write ~80 words of DISTINCT coaching "
+                               f"commentary, STARTING with the moves in SAN: "
+                               f"what they did, eval meaning, and the key "
+                               f"idea. NEVER reuse a template or phrases like "
+                               f"'poised to begin' — describe ONLY what is "
+                               f"actually on the board now. Be honest about "
+                               f"blunders. Do NOT call tools.]")
                 else:
                     content = (f"[System directive: YOU are the coach playing "
                                f"{'White' if agent_col else 'Black'} AGAINST the "

@@ -148,6 +148,89 @@ def coach_move(movetime_ms: int = 300) -> str:
             f"Other options {mover} had: {', '.join(alts) if alts else 'none'}.")
 
 
+# First two plies of common openings (White move, Black reply) for setup requests
+OPENING_BOOK = {
+    "sicilian dragon": ["e4", "c5", "Nf3", "d6", "d4", "cxd4", "Nxd4",
+                        "Nf6", "Nc3", "g6"],
+    "sicilian najdorf": ["e4", "c5", "Nf3", "d6", "d4", "cxd4", "Nxd4",
+                         "Nf6", "Nc3", "a6"],
+    "sicilian scheveningen": ["e4", "c5", "Nf3", "d6", "d4", "cxd4", "Nxd4",
+                              "Nf6", "Nc3", "e6"],
+    "sicilian classical": ["e4", "c5", "Nf3", "d6", "d4", "cxd4", "Nxd4",
+                           "Nf6", "Nc3", "Nc6"],
+    "sicilian accelerated": ["e4", "c5", "Nf3", "Nc6"],
+    "sicilian sveshnikov": ["e4", "c5", "Nf3", "Nc6", "d4", "cxd4", "Nxd4",
+                            "Nf6", "Nc3", "e5"],
+    # bare variation names (unambiguous without "sicilian")
+    "dragon": ["e4", "c5", "Nf3", "d6", "d4", "cxd4", "Nxd4", "Nf6",
+               "Nc3", "g6"],
+    "najdorf": ["e4", "c5", "Nf3", "d6", "d4", "cxd4", "Nxd4", "Nf6",
+                "Nc3", "a6"],
+    "scheveningen": ["e4", "c5", "Nf3", "d6", "d4", "cxd4", "Nxd4", "Nf6",
+                     "Nc3", "e6"],
+    "classical sicilian": ["e4", "c5", "Nf3", "d6", "d4", "cxd4", "Nxd4",
+                           "Nf6", "Nc3", "Nc6"],
+    "accelerated sicilian": ["e4", "c5", "Nf3", "Nc6"],
+    "sveshnikov": ["e4", "c5", "Nf3", "Nc6", "d4", "cxd4", "Nxd4",
+                   "Nf6", "Nc3", "e5"],
+    "sicilian": ["e4", "c5"], "sicillian": ["e4", "c5"],
+    "french": ["e4", "e6"], "caro": ["e4", "c6"], "caro-kann": ["e4", "c6"],
+    "scandinavian": ["e4", "d5"], "pirc": ["e4", "d6"], "modern": ["e4", "d6"],
+    "aleph zero": ["e4", "g6"], "king's indian": ["d4", "Nf6"],
+    "kid": ["d4", "Nf6"], "kings indian": ["d4", "Nf6"],
+    "queens indian": ["d4", "Nf6"], "queen's indian": ["d4", "Nf6"],
+    "grunfeld": ["d4", "Nf6"], "benoni": ["d4", "Nf6"],
+    "english": ["c4"], "queens gambit": ["d4", "d5"],
+    "london": ["d4", "d5"], "colle": ["d4", "d5"],
+    "ruy lopez": ["e4", "e5"], "italian": ["e4", "e5"],
+    "scotch": ["e4", "e5"], "petrov": ["e4", "e5"], "ruyak": ["e4", "e5"],
+    "reti": ["Nf3"], "benko": ["d4", "Nf6"], "catalan": ["d4", "Nf6"],
+    "nimzo indian": ["d4", "Nf6"], "bogo indian": ["d4", "Nf6"],
+    "trompowsky": ["d4"], "hippopotamus": ["e4", "a6"],
+}
+
+
+def setup_opening(message: str):
+    """Detect 'play the Sicilian as black' style requests.
+
+    Returns list of SAN moves to play, or None. Only fires when the user
+    asks to play/start an opening (not when merely mentioning one).
+    """
+    text = message.lower().replace("sicillian", "sicilian")
+    if not re.search(r"\b(?:play|use|choose|pick|start|try|go\s+for|be\s+in)\b",
+                     text):
+        return None
+    for name in sorted(OPENING_BOOK, key=len, reverse=True):
+        if re.search(rf"\b{re.escape(name)}\b", text):
+            return OPENING_BOOK[name]
+    return None
+
+
+def play_moves_san(sans: list) -> str:
+    """Play SAN moves deterministically on the current board (setup use)."""
+    board = _current_board()
+    played = []
+    for tok in sans:
+        try:
+            m = board.parse_san(tok)
+        except ValueError:
+            break
+        san = board.san(m)
+        CTX["stack"].append(CTX["fen"])
+        board.push(m)
+        played.append(san)
+        _record_move(san)
+    CTX["fen"] = board.fen()
+    CTX["ply"] = None
+    CTX["demo"] = [board.fen()] if played else None
+    if board.is_game_over() and CTX["played"]:
+        w = board.outcome().winner
+        CTX["played"]["headers"]["Result"] = (
+            "1-0" if w == chess.WHITE else "0-1" if w == chess.BLACK
+            else "1/2-1/2")
+    return " ".join(played) if played else "could not play the opening"
+
+
 def opponent_setup(message: str):
     """Detect role setup ('you play white' / 'I play as black'); set CTX color."""
     text = message.lower()
@@ -179,8 +262,9 @@ _OPPONENT_TURN = re.compile(
 
 _ANALYSIS_INTENT = re.compile(
     r"analy|explain|position|evaluat|\beval\b|best\s+move|what\s+(?:should|move)"
-    r"|how\s+(?:should|to\s+play)|suggest|pawn|knight|bishop|rook|queen|square",
-    re.I)
+    r"|how\s+(?:should|to\s+play)|suggest|pawn|knight|bishop|rook|queen|square"
+    r"|plan|benefit|advantage|idea|strateg|long.?term|goal|threat|pawn\s+chain"
+    r"|weakness|strong|attack|defen", re.I)
 
 
 def wants_analysis(message: str) -> bool:
@@ -191,8 +275,22 @@ def position_brief(movetime_ms: int = 300) -> str:
     """Deterministic facts + engine lines for the current position."""
     board = _current_board()
     out = [f"FEN: {board.fen()}",
-           f"Side to move: {'White' if board.turn else 'Black'}",
-           "Pieces:", _placement(board), "", "Facts:"]
+           f"Side to move: {'White' if board.turn else 'Black'}"]
+    # last played move, if any (played game or loaded PGN)
+    lm = None
+    if CTX.get("played") and CTX["played"]["sans"]:
+        lm = CTX["played"]["sans"][-1]
+    elif CTX.get("game") and CTX.get("ply"):
+        g = CTX["game"]
+        if 0 < CTX["ply"] <= len(g["sans"]):
+            lm = g["sans"][CTX["ply"] - 1]
+    if lm:
+        if CTX.get("played"):
+            last_white = len(CTX["played"]["sans"]) % 2 == 1
+        else:
+            last_white = (CTX.get("ply") or 0) % 2 == 1
+        out.append(f"Last move played: {'White' if last_white else 'Black'} {lm}")
+    out += ["Pieces:", _placement(board), "", "Facts:"]
     out += [f"- {f}" for f in coach.gather_facts(board)]
     sf = _sf()
     if sf:
