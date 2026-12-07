@@ -105,6 +105,8 @@ async def chat_endpoint(body: ChatIn):
                     out = agent.coach_move(300)
                 except Exception as e:
                     out = f"coach_move failed: {e}"
+                # push the new position to the board BEFORE the LLM comments
+                yield _sse({"type": "state", **agent.game_snapshot()})
                 um = agent.CTX.get("last_user_move") or {}
                 u_txt = (f" The user just played {um.get('san','?')} "
                          f"(eval {um.get('eval','?')}, their best replies "
@@ -320,7 +322,8 @@ def play_move(fen: str = Form(...), uci: str = Form(...)):
                                            "replies": replies}
     except Exception:
         pass
-    return {"fen": board.fen(), "san": san, "status": status}
+    return {"fen": board.fen(), "san": san, "status": status,
+            "snapshot": agent.game_snapshot()}
 
 
 @app.get("/api/export_pgn")

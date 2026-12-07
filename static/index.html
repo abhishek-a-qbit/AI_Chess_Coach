@@ -324,7 +324,11 @@ async function doMove(uci) {
   boardFen = d.fen;
   manualPos = true;
   selSq = null; legalMap = null; clearArrow();
-  renderBoard(boardFen); updateNav();
+  if (d.snapshot) {
+    applySnap(d.snapshot);          // updates move list + board instantly
+  } else {
+    renderBoard(boardFen); updateNav();
+  }
   const extra = d.status === "ok" ? "" : ` (${d.status})`;
   statusEl.textContent = `${d.san}${extra} — ${boardFen.split(" ")[1]==="w"?"White":"Black"} to move`;
   if (agentColor) {
