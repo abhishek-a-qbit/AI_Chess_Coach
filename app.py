@@ -7,8 +7,10 @@ from __future__ import annotations
 
 import json
 import os
+import re
 
 import chess
+import chess.engine
 import chess.pgn
 from fastapi import FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.responses import FileResponse, StreamingResponse
@@ -38,7 +40,12 @@ def models():
     try:
         with urllib.request.urlopen(OLLAMA_TAGS, timeout=5) as resp:
             data = json.loads(resp.read())
-        return {"models": [m["name"] for m in data.get("models", [])]}
+        out = [f"ollama:{m['name']}" for m in data.get("models", [])]
+        if os.environ.get("GEMINI_API_KEY"):
+            out.insert(0, "gemini:gemini-3.5-flash-lite")
+        if os.environ.get("OPENAI_API_KEY"):
+            out.insert(0, "openai:gpt-4o-mini")
+        return {"models": out}
     except Exception:
         return {"models": [], "error": "Ollama not reachable"}
 
@@ -84,9 +91,13 @@ async def chat_endpoint(body: ChatIn):
                        f"eval swings, which moves were mistakes/blunders, and "
                        f"one lesson. Do NOT call tools or invent moves.]")
         agent_col = agent.opponent_setup(user_text)
-        if agent.wants_agent_move(user_text) and agent_col is not None:
+        self_play = bool(agent.CTX.get("self_play"))
+        move_req = (agent.wants_agent_move(user_text) or
+                    (self_play and re.search(r"\b(?:self|start|begin|play)\b",
+                                             user_text, re.I)))
+        if move_req and (agent_col is not None or self_play):
             board = agent._current_board()
-            if board.turn == agent_col:
+            if self_play or board.turn == agent_col:
                 # It's genuinely the agent's turn — move deterministically so
                 # pieces actually move; the LLM only comments.
                 yield _sse({"type": "tool", "name": "coach_move"})
@@ -98,19 +109,33 @@ async def chat_endpoint(body: ChatIn):
                 u_txt = (f" The user just played {um.get('san','?')} "
                          f"(eval {um.get('eval','?')}, their best replies "
                          f"were {', '.join(um.get('replies',[])) or 'none'}).")
-                content = (f"[System directive: YOU are the coach playing "
-                           f"{'White' if agent_col else 'Black'} AGAINST the "
-                           f"user, who plays {'Black' if agent_col else 'White'}. "
-                           f"coach_move was ALREADY RUN — result: {out}\n"
-                           f"{u_txt}\nBoard now:\n{agent._current_board()}\n"
-                           f"Write ~120 words covering BOTH moves: (1) what "
-                           f"the USER's move did, (2) the move YOU (your "
-                           f"color) just played and why — say 'I played'/"
-                           f"'White played', NEVER 'your move' for your own "
-                           f"move; (3) what the eval means for THEM; (4) what "
-                           f"they should watch/do next. Use the board diagram "
-                           f"to reference pieces accurately. Do NOT call "
-                           f"tools.]")
+                if self_play:
+                    content = (f"[System directive: SELF-PLAY mode — you are "
+                               f"commentating a game where the engine plays "
+                               f"BOTH sides. coach_move was ALREADY RUN — "
+                               f"result: {out}\nBoard now:\n"
+                               f"{agent._current_board()}\n"
+                               f"Write ~100 words of coaching commentary, "
+                               f"STARTING with the move in SAN (e.g. '7. "
+                               f"Nf3'): what it did, eval meaning, and the "
+                               f"key strategic/tactical idea. Be honest "
+                               f"about blunders — no flattery. Do NOT call "
+                               f"tools.]")
+                else:
+                    content = (f"[System directive: YOU are the coach playing "
+                               f"{'White' if agent_col else 'Black'} AGAINST the "
+                               f"user, who plays {'Black' if agent_col else 'White'}. "
+                               f"coach_move was ALREADY RUN — result: {out}\n"
+                               f"{u_txt}\nBoard now:\n{agent._current_board()}\n"
+                               f"Write ~120 words STARTING with the moves "
+                               f"in SAN order: (1) the USER's move and what "
+                               f"it did, (2) the move YOU (your "
+                               f"color) just played and why — say 'I played'/"
+                               f"'White played', NEVER 'your move' for your own "
+                               f"move; (3) what the eval means for THEM; (4) what "
+                               f"they should watch/do next. Use the board diagram "
+                               f"to reference pieces accurately. Do NOT call "
+                               f"tools.]")
             else:
                 content = (f"[System directive: it is NOT your turn — it's "
                            f"{'Black' if agent_col else 'White'}'s move. The "
@@ -200,7 +225,6 @@ def review(first: int = 1, last: int = 0, movetime: int = 250):
 @app.get("/api/hint")
 def hint(fen: str, movetime: int = 400):
     """Engine's best move for a position: {uci, san, cp, mate}."""
-    import chess.engine
     try:
         board = chess.Board(fen)
     except ValueError as e:
@@ -271,12 +295,17 @@ def play_move(fen: str = Form(...), uci: str = Form(...)):
     board.push(m)
     agent.CTX["fen"] = board.fen()
     agent.CTX["ply"] = None
+    agent._record_move(san)
+    if board.is_game_over() and agent.CTX["played"]:
+        w = board.outcome().winner
+        agent.CTX["played"]["headers"]["Result"] = (
+            "1-0" if w == chess.WHITE else "0-1" if w == chess.BLACK
+            else "1/2-1/2")
     status = ("checkmate" if board.is_checkmate() else
               "stalemate" if board.is_stalemate() else
               "check" if board.is_check() else "ok")
     # quick eval so opponent-mode commentary can cover the USER's move too
     try:
-        import chess.engine
         sf = coach.find_stockfish()
         if sf:
             with chess.engine.SimpleEngine.popen_uci(sf) as eng:
@@ -294,10 +323,18 @@ def play_move(fen: str = Form(...), uci: str = Form(...)):
     return {"fen": board.fen(), "san": san, "status": status}
 
 
+@app.get("/api/export_pgn")
+def export_pgn():
+    """Download the game played this session as PGN."""
+    pgn = agent.export_pgn()
+    if not pgn:
+        raise HTTPException(400, "No game recorded yet")
+    return {"pgn": pgn}
+
+
 @app.get("/api/eval")
 def eval_position(fen: str, movetime: int = 250):
     """Quick engine eval for the eval bar. Returns centipawns (white POV) or mate."""
-    import chess.engine
     try:
         board = chess.Board(fen)
     except ValueError as e:

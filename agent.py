@@ -15,6 +15,7 @@ import uuid
 from typing import Annotated, TypedDict
 
 import chess
+import chess.engine
 import chess.pgn
 from langchain_core.messages import AIMessage, HumanMessage, SystemMessage
 from langchain_core.tools import tool
@@ -54,6 +55,9 @@ CTX: dict = {
     "stack": [],    # fens for undo of manual/play_move pushes
     "demo": None,   # fens to animate once (set by play_line, popped by snapshot)
     "agent_color": None,  # which side the agent plays in vs-the-user mode
+    "self_play": False,   # agent plays both sides, narrating
+    "played": None,       # {"sans": [...], "fens": [...], "headers": {...}}
+                         # recorded game for moves played this session
 }
 
 
@@ -89,7 +93,6 @@ def load_pgn_text(pgn_text: str) -> dict:
 
 def coach_move(movetime_ms: int = 300) -> str:
     """Engine plays the side-to-move's best move (agent-as-opponent mode)."""
-    import chess.engine
     board = _current_board()
     sf = _sf()
     if not sf:
@@ -132,6 +135,12 @@ def coach_move(movetime_ms: int = 300) -> str:
     CTX["fen"] = board.fen()
     CTX["ply"] = None
     CTX["demo"] = [board.fen()]
+    _record_move(san)
+    if board.is_game_over() and CTX["played"]:
+        w = board.outcome().winner
+        CTX["played"]["headers"]["Result"] = (
+            "1-0" if w == chess.WHITE else "0-1" if w == chess.BLACK
+            else "1/2-1/2")
     tail = " Checkmate!" if board.is_checkmate() else " (check)" if board.is_check() else ""
     opp = "Black" if mover == "White" else "White"
     return (f"{mover} played {san}.{tail} Eval now {ev} (positive favors White). "
@@ -151,6 +160,13 @@ def opponent_setup(message: str):
     m2 = re.search(r"\bi(?:'m| am)?\s*(?:playing\s+)?as\s+(white|black)\b", text)
     if m2 and col is None:
         col = chess.BLACK if m2.group(1) == "white" else chess.WHITE
+    if re.search(r"\bself[\s-]?play\b|\bplay\s+(?:against\s+)?yourself\b|"
+                 r"\bboth\s+sides\b|\bcoach\s+vs\s+coach\b", text):
+        CTX["self_play"] = True
+        CTX["agent_color"] = None
+        return None
+    if re.search(r"\b(?:stop|end|quit)\s+(?:the\s+)?(?:self[\s-]?play|game)\b", text):
+        CTX["self_play"] = False
     if col is not None:
         CTX["agent_color"] = col
     return CTX.get("agent_color")
@@ -196,16 +212,50 @@ def wants_agent_move(message: str) -> bool:
     return bool(_OPPONENT_TURN.search(message))
 
 
+def _record_move(san: str) -> None:
+    """Append a played move to the session game record (for PGN export)."""
+    if CTX["game"] is not None:
+        return  # browsing a loaded PGN — don't record
+    if CTX["played"] is None:
+        CTX["played"] = {"sans": [], "fens": [chess.STARTING_FEN],
+                         "headers": {"White": "White", "Black": "Black",
+                                     "Result": "*"}}
+    CTX["played"]["sans"].append(san)
+    CTX["played"]["fens"].append(CTX["fen"])
+
+
+def export_pgn() -> str:
+    """Return the recorded game as a PGN string."""
+    g = CTX["played"]
+    if not g or not g["sans"]:
+        return ""
+    game = chess.pgn.Game()
+    for k, v in g["headers"].items():
+        game.headers[k] = v
+    node = game
+    for san in g["sans"]:
+        board = node.board()
+        node = node.add_variation(board.parse_san(san))
+    return str(game)
+
+
 def game_snapshot() -> dict:
     g = CTX["game"]
     snap = {"fen": CTX["fen"], "ply": CTX["ply"], "manual": CTX["ply"] is None,
             "demo": CTX.pop("demo", None),
             "agent_color": ("w" if CTX.get("agent_color") == chess.WHITE
                             else "b" if CTX.get("agent_color") == chess.BLACK
-                            else None)}
+                            else None),
+            "self_play": bool(CTX.get("self_play")),
+            "game_over": chess.Board(CTX["fen"]).is_game_over()}
     if g:
         snap.update({"sans": g["sans"], "fens": g["fens"],
                      "headers": g["headers"], "opening": g.get("opening")})
+    elif CTX.get("played") and CTX["played"]["sans"]:
+        # expose the session game (vs coach / self-play) like a loaded PGN
+        p = CTX["played"]
+        snap.update({"sans": p["sans"], "fens": p["fens"],
+                     "headers": p["headers"]})
     return snap
 
 
@@ -298,7 +348,6 @@ def _eval_one(board: chess.Board, engine, movetime_ms: int) -> float:
 
 def _game_evals(game: dict, lo: int, hi: int, movetime_ms: int) -> dict[int, float]:
     """Engine eval (pawns, + favors White) of fens[i] for i in [lo, hi]."""
-    import chess.engine
     sf = _sf()
     if not sf:
         raise RuntimeError("Stockfish engine not found")
@@ -612,12 +661,21 @@ Rules:
 - Explain using ONLY the tool results, the Pieces list above, and the
   position. NEVER guess where pieces are — check the Pieces list first.
   Never invent engine lines, evaluations, or piece locations.
+- Be HONEST, not flattering. If a move was bad, say so plainly and cite
+  the eval swing. No generic praise ("great move!", "solid choice!") —
+  every comment must reference concrete facts: material, eval, piece
+  activity, pawn structure, king safety, or a concrete threat.
 - If no game is loaded and the user asks about "the game", ask them to upload a PGN.
 - NEVER write tool calls, JSON, or code in your reply text — invoke tools
   silently through the tool mechanism only.
 - NEVER paste FEN strings, UCI moves, ply numbers, or raw tool output into
   your reply. Describe positions in plain language (e.g., "after Black's
   5th move ...d6") — the user sees the board move, they don't need the data.
+- Write moves ONLY in SAN notation with spaces: "1. e4 e5 2. Nf3". NEVER
+  write UCI ("e2e4"), never merge move number and move ("1.e4"), never
+  concatenate moves ("e4e5").
+- When announcing or discussing a move, state the MOVE FIRST in SAN
+  (e.g. "12...Nf6"), THEN explain it — never bury the move inside prose.
 - Keep replies conversational and under ~200 words unless asked for depth.
 - When the user uploads a PGN via the UI, it is auto-loaded; use goto_ply to
   revisit positions and analyze_position to explain them.
@@ -690,20 +748,37 @@ _graphs: dict[str, tuple] = {}
 
 
 def get_graph(model: str):
-    """Return (compiled_graph, bound_llm) for a model, building on first use."""
+    """Return (compiled_graph, bound_llm) for a model, building on first use.
+
+    `model` may be "provider:name" (e.g. "gemini:gemini-3.5-flash-lite",
+    "ollama:qwen3:8b"); otherwise COACH_PROVIDER env decides.
+    """
     provider = os.environ.get("COACH_PROVIDER", "ollama")
+    head, _, tail = model.partition(":")
+    explicit = head in ("ollama", "gemini", "openai", "cloud") and bool(tail)
+    if explicit:
+        provider = "openai" if head == "cloud" else head
+        model = tail
     key = f"{provider}:{model}"
     if key not in _graphs:
-        if provider in ("openai", "cloud") and os.environ.get("OPENAI_API_KEY"):
+        if provider in ("openai", "cloud") and (
+                os.environ.get("OPENAI_API_KEY") or explicit):
             from langchain_openai import ChatOpenAI
-            llm = ChatOpenAI(model=os.environ.get("COACH_MODEL", "gpt-4o-mini"),
-                             api_key=os.environ["OPENAI_API_KEY"],
-                             temperature=0.3).bind_tools(TOOLS)
-        elif provider == "gemini" and os.environ.get("GEMINI_API_KEY"):
+            mname = model if explicit else os.environ.get(
+                "COACH_MODEL", "gpt-4o-mini")
+            llm = ChatOpenAI(model=mname,
+                             api_key=os.environ.get("OPENAI_API_KEY", "ollama"),
+                             temperature=0.3,
+                             base_url=None if os.environ.get("OPENAI_API_KEY")
+                             else OLLAMA_BASE + "/v1").bind_tools(TOOLS)
+        elif provider == "gemini" and (
+                os.environ.get("GEMINI_API_KEY") or explicit):
             from langchain_google_genai import ChatGoogleGenerativeAI
+            mname = model if explicit else os.environ.get(
+                "COACH_MODEL", "gemini-3.5-flash-lite")
             llm = ChatGoogleGenerativeAI(
-                model=os.environ.get("COACH_MODEL", "gemini-3.5-flash-lite"),
-                google_api_key=os.environ["GEMINI_API_KEY"],
+                model=mname,
+                google_api_key=os.environ.get("GEMINI_API_KEY", ""),
                 temperature=0.3).bind_tools(TOOLS)
         else:
             llm = ChatOllama(model=model, base_url=OLLAMA_BASE, temperature=0.3,
@@ -791,3 +866,10 @@ def reset_conversation() -> None:
     """Start a fresh conversation thread (board/game context is kept)."""
     global THREAD_ID
     THREAD_ID = f"default-{os.urandom(4).hex()}"
+    CTX["agent_color"] = None
+    CTX["last_user_move"] = None
+    CTX["game"] = None      # unload PGN so old games aren't "remembered"
+    CTX["ply"] = None
+    CTX["stack"] = []
+    CTX["demo"] = None
+    CTX["played"] = None

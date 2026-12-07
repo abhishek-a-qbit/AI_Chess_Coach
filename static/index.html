@@ -47,10 +47,10 @@
   #controls button:disabled { opacity:.35; cursor:default; }
   #moves { background:#2a2a2a; border:1px solid #444; border-radius:8px; padding:10px;
            flex:1; min-height:60px; overflow-y:auto; font-family:monospace; font-size:.85rem; }
-  #moves .mv { cursor:pointer; padding:1px 4px; border-radius:3px; display:inline-block; }
+  #moves .mv { cursor:pointer; padding:1px 5px; border-radius:3px; display:inline-block; margin:0 1px; }
   #moves .mv:hover { background:#555; }
   #moves .mv.cur { background:var(--accent); color:#fff; }
-  #moves .num { color:#888; }
+  #moves .num { color:#888; margin:0 3px 0 8px; }
   #status { font-size:.8rem; color:#999; min-height:1em; }
   #boardwrap { position:relative; width:max-content; }
   #arrowlayer { position:absolute; inset:0; width:100%; height:100%;
@@ -120,6 +120,7 @@
       <button id="flipBtn">Flip</button>
       <button id="hintBtn" title="Show engine's best move">💡</button>
       <button id="undoBtn" title="Undo move">⟲</button>
+      <button id="pgnBtn" title="Download recorded game as PGN">PGN</button>
     </div>
     <div id="status">Start position — White to move · click pieces to move</div>
     <div id="moves"><span class="num">Upload a PGN to browse moves, or ask the coach.</span></div>
@@ -133,12 +134,6 @@
 
   <div id="chatcol">
     <div id="chat"></div>
-    <div id="chips">
-      <button data-msg="Analyze the current position.">Analyze position</button>
-      <button data-msg="Explain what is going on in this position.">Explain position</button>
-      <button data-msg="What are the best moves here and why?">Best moves?</button>
-      <button data-msg="Review this game and point out my biggest mistakes.">Review my game</button>
-    </div>
     <div id="thinking">Coach is thinking… (local model, may take a bit)</div>
     <div class="error" id="err"></div>
     <div id="inputrow">
@@ -165,6 +160,8 @@ let curArrow = null;      // hint arrow uci to redraw
 let isBusy = false;
 let reviewedKey = null;   // game signature already auto-reviewed
 let agentColor = null;    // "w"/"b" when agent plays against the user
+let selfPlay = false;     // engine plays both sides
+let gameOver = false;
 
 const boardEl = document.getElementById("board");
 const chatEl = document.getElementById("chat");
@@ -337,6 +334,18 @@ async function doMove(uci) {
   }
 }
 
+document.getElementById("pgnBtn").onclick = async () => {
+  try {
+    const r = await fetch("/api/export_pgn");
+    const d = await r.json();
+    if (!r.ok) { document.getElementById("err").textContent = d.detail || "No game"; return; }
+    const blob = new Blob([d.pgn], {type:"text/plain"});
+    const a = document.createElement("a");
+    a.href = URL.createObjectURL(blob); a.download = "game.pgn"; a.click();
+    URL.revokeObjectURL(a.href);
+  } catch(e) { document.getElementById("err").textContent = "PGN export failed"; }
+};
+
 document.getElementById("undoBtn").onclick = async () => {
   const r = await fetch("/api/undo", {method:"POST"});
   const d = await r.json();
@@ -412,6 +421,18 @@ function addMsg(role, text, isHtml) {
   return d;
 }
 
+function fmtMd(s) {
+  // minimal markdown for assistant text: escape HTML, strip LaTeX, bold/italic/code
+  return s.replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;")
+    .replace(/\\text\{([^}]*)\}/g, "$1")
+    .replace(/\\\[([\s\S]*?)\\\]/g, "$1")
+    .replace(/\\\(([\s\S]*?)\\\)/g, "$1")
+    .replace(/\$\$?([^$]+)\$\$?/g, "$1")
+    .replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>")
+    .replace(/\*([^*\n]+)\*/g, "<em>$1</em>")
+    .replace(/`([^`]+)`/g, "<code>$1</code>");
+}
+
 let currentAbort = null;
 
 function setBusy(b) {
@@ -440,6 +461,7 @@ async function send(text, opts) {
   const bubble = addMsg("assistant", "");
   const thinkEl = document.getElementById("thinking");
   currentAbort = new AbortController();
+  let aborted = false;
   try {
     const r = await fetch("/api/chat", {
       method:"POST", headers:{"Content-Type":"application/json"},
@@ -466,7 +488,7 @@ async function send(text, opts) {
           try { ev = JSON.parse(line.slice(6)); } catch { continue; }
           if (ev.type === "token") {
             rawText += ev.text;
-            bubble.textContent = stripThink(rawText);
+            bubble.innerHTML = fmtMd(stripThink(rawText));
             chatEl.scrollTop = chatEl.scrollHeight;
           } else if (ev.type === "tool") {
             thinkEl.textContent = `Using tool: ${ev.name}…`;
@@ -485,10 +507,11 @@ async function send(text, opts) {
       .replace(/```json[\s\S]*?```/g, "")
       .replace(/```[\s\S]*?```/g, "")
       .trim();
-    bubble.textContent = finalText || bubble.textContent.trim() || "(no response)";
+    bubble.innerHTML = fmtMd(finalText || bubble.textContent.trim() || "(no response)");
     speak(bubble.textContent);
   } catch(e) {
-    if (e.name === "AbortError") {
+    aborted = e.name === "AbortError";
+    if (aborted) {
       bubble.textContent += (bubble.textContent ? "\n" : "") + "■ stopped";
     } else {
       bubble.textContent += (bubble.textContent ? "\n" : "") + "[error: " + e.message + "]";
@@ -498,6 +521,10 @@ async function send(text, opts) {
     thinkEl.textContent = "Coach is thinking… (local model, may take a bit)";
     currentAbort = null;
     setBusy(false);
+    // self-play: chain the next engine move automatically until game over
+    if (selfPlay && !gameOver && !aborted) {
+      setTimeout(() => send("[self play] your turn", {echo:false}), 900);
+    }
   }
 }
 
@@ -505,12 +532,15 @@ function applySnap(d) {
   // board/game context returned by the agent
   manualPos = !!d.manual;
   agentColor = d.agent_color || null;
-  if (d.manual) {
-    boardFen = d.fen;   // user/agent moved off the loaded game — keep it browsable
-  } else if (d.sans && d.sans.length) {
+  if (d.self_play !== undefined) selfPlay = !!d.self_play;
+  if (d.game_over !== undefined) gameOver = !!d.game_over;
+  if (d.sans && d.sans.length) {
+    // loaded PGN or a played game (vs coach / self-play) — populate move list
     game = {sans:d.sans, fens:d.fens, headers:d.headers||{}, opening:d.opening};
     plyIdx = Math.min(d.ply ?? d.sans.length, game.sans.length);
-    boardFen = game.fens[plyIdx];
+    boardFen = d.manual ? d.fen : game.fens[plyIdx];
+  } else if (d.manual) {
+    boardFen = d.fen;   // user/agent moved off the loaded game — keep it browsable
   } else if (d.fen) {
     boardFen = d.fen;
     game = null; plyIdx = 0;
@@ -598,9 +628,6 @@ document.getElementById("sendBtn").onclick = () => send();
 document.getElementById("msgInput").addEventListener("keydown", e => {
   if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); send(); }
 });
-document.querySelectorAll("#chips button").forEach(b =>
-  b.onclick = () => send(b.dataset.msg));
-
 // ---------- PGN upload ----------
 document.getElementById("pgnFile").addEventListener("change", async e => {
   const f = e.target.files[0]; if (!f) return;
@@ -662,8 +689,11 @@ document.addEventListener("click", () => speechSynthesis.getVoices(), {once:true
 // ---------- model + reset ----------
 fetch("/api/models").then(r=>r.json()).then(d => {
   const sel = document.getElementById("model"); sel.innerHTML = "";
-  (d.models.length ? d.models : ["qwen3:8b"]).forEach(m => {
-    const o = document.createElement("option"); o.value=o.textContent=m; sel.appendChild(o);
+  (d.models.length ? d.models : ["ollama:qwen3:8b"]).forEach(m => {
+    const [prov, name] = m.includes(":") ? m.split(/:(.+)/) : ["ollama", m];
+    const label = {gemini:"Gemini", openai:"OpenAI", ollama:"Local"}[prov] || prov;
+    const o = document.createElement("option");
+    o.value = m; o.textContent = `${name} — ${label}`; sel.appendChild(o);
   });
   currentModel = sel.value;
   sel.onchange = () => currentModel = sel.value;
@@ -671,7 +701,7 @@ fetch("/api/models").then(r=>r.json()).then(d => {
 document.getElementById("resetBtn").onclick = async () => {
   await fetch("/api/reset", {method:"POST"});
   chatEl.innerHTML = "";
-  addMsg("system", "New conversation started. Board context kept.");
+  addMsg("system", "New chat started — conversation and game history cleared. Board position kept.");
 };
 
 addMsg("assistant", "Hi! I'm your local chess coach. Upload a PGN with the 📎 button, paste a FEN into the chat, or click a suggestion below. I can analyze positions with Stockfish and explain them — everything stays on your machine.");
