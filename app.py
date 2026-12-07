@@ -261,8 +261,8 @@ def hint(fen: str, movetime: int = 400):
 
 
 @app.post("/api/reset")
-def reset():
-    agent.reset_conversation()
+def reset(hard: bool = False):
+    agent.reset_conversation(hard=hard)
     return {"ok": True}
 
 

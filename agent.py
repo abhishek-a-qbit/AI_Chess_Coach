@@ -113,6 +113,7 @@ def coach_move(movetime_ms: int = 300) -> str:
         if best is None:
             return "Engine returned no move."
         san = board.san(best)
+        pre_fen = board.fen()
         CTX["stack"].append(CTX["fen"])
         board.push(best)
         # eval + the OPPONENT's best replies on the new position
@@ -134,7 +135,7 @@ def coach_move(movetime_ms: int = 300) -> str:
             replies, ev = [], "?"
     CTX["fen"] = board.fen()
     CTX["ply"] = None
-    CTX["demo"] = [board.fen()]
+    CTX["demo"] = [pre_fen, board.fen()]
     _record_move(san)
     if board.is_game_over() and CTX["played"]:
         w = board.outcome().winner
@@ -209,7 +210,7 @@ def setup_opening(message: str):
 def play_moves_san(sans: list) -> str:
     """Play SAN moves deterministically on the current board (setup use)."""
     board = _current_board()
-    played = []
+    played, demo_fens = [], []
     for tok in sans:
         try:
             m = board.parse_san(tok)
@@ -219,10 +220,11 @@ def play_moves_san(sans: list) -> str:
         CTX["stack"].append(CTX["fen"])
         board.push(m)
         played.append(san)
+        demo_fens.append(board.fen())
         _record_move(san)
     CTX["fen"] = board.fen()
     CTX["ply"] = None
-    CTX["demo"] = [board.fen()] if played else None
+    CTX["demo"] = demo_fens or None
     if board.is_game_over() and CTX["played"]:
         w = board.outcome().winner
         CTX["played"]["headers"]["Result"] = (
@@ -960,14 +962,18 @@ def chat(model: str, message: str) -> tuple[str, dict]:
     return reply, game_snapshot()
 
 
-def reset_conversation() -> None:
-    """Start a fresh conversation thread (board/game context is kept)."""
+def reset_conversation(hard: bool = False) -> None:
+    """Start a fresh conversation thread (board/game context is kept,
+    unless hard=True which also resets the board to the start position)."""
     global THREAD_ID
     THREAD_ID = f"default-{os.urandom(4).hex()}"
     CTX["agent_color"] = None
+    CTX["self_play"] = False
     CTX["last_user_move"] = None
     CTX["game"] = None      # unload PGN so old games aren't "remembered"
     CTX["ply"] = None
     CTX["stack"] = []
     CTX["demo"] = None
     CTX["played"] = None
+    if hard:
+        CTX["fen"] = chess.STARTING_FEN

@@ -104,6 +104,8 @@
   <button class="small" id="coachBtn" title="Coach mode: feedback after each of your moves">Coach</button>
   <button class="small" id="voiceBtn" title="Toggle voice">🔊</button>
   <button class="small" id="resetBtn">New chat</button>
+  <button class="small" id="refreshBtn" title="Reload the page">⟳</button>
+  <button class="small" id="reloadBtn" title="Wipe everything — board back to start, reload page">Reload</button>
 </header>
 <main>
   <div id="left">
@@ -532,6 +534,7 @@ async function send(text, opts) {
   }
 }
 
+let demoChain = Promise.resolve();   // serialize board animations
 function applySnap(d) {
   // board/game context returned by the agent
   manualPos = !!d.manual;
@@ -551,7 +554,9 @@ function applySnap(d) {
   }
   clearArrow();
   if (d.demo && d.demo.length) {
-    demoAnim(d.demo, d.fen);   // agent played a line — animate through it
+    // queue animations so back-to-back moves play move-by-move, not teleport
+    const dd = d.demo, ff = d.fen;
+    demoChain = demoChain.then(() => demoAnim(dd, ff));
   } else {
     renderBoard(boardFen); updateNav();
   }
@@ -706,6 +711,11 @@ document.getElementById("resetBtn").onclick = async () => {
   await fetch("/api/reset", {method:"POST"});
   chatEl.innerHTML = "";
   addMsg("system", "New chat started — conversation and game history cleared. Board position kept.");
+};
+document.getElementById("refreshBtn").onclick = () => location.reload();
+document.getElementById("reloadBtn").onclick = async () => {
+  await fetch("/api/reset?hard=true", {method:"POST"});
+  location.reload();
 };
 
 addMsg("assistant", "Hi! I'm your local chess coach. Upload a PGN with the 📎 button, paste a FEN into the chat, or click a suggestion below. I can analyze positions with Stockfish and explain them — everything stays on your machine.");
