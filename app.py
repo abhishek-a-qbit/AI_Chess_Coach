@@ -121,6 +121,8 @@ async def chat_endpoint(body: ChatIn):
                         outs.append(f"coach_move failed: {e}")
                     yield _sse({"type": "state", **agent.game_snapshot()})
                 out = " | ".join(outs)
+                sans_n = len((agent.CTX.get("played") or {}).get("sans") or [])
+                mvnum = max(1, (sans_n + 1) // 2)
                 um = agent.CTX.get("last_user_move") or {}
                 u_txt = (f" The user just played {um.get('san','?')} "
                          f"(eval {um.get('eval','?')}, their best replies "
@@ -128,7 +130,8 @@ async def chat_endpoint(body: ChatIn):
                 if self_play:
                     content = (f"[System directive: SELF-PLAY mode — you are "
                                f"commentating a game where the engine plays "
-                               f"BOTH sides. Moves just played: {out}\n"
+                               f"BOTH sides. This is move {mvnum}. Moves just "
+                               f"played: {out}\n"
                                f"Board now:\n{agent._current_board()}\n"
                                f"Write ~80 words of DISTINCT coaching "
                                f"commentary, STARTING with the moves in SAN: "
@@ -141,7 +144,7 @@ async def chat_endpoint(body: ChatIn):
                     content = (f"[System directive: YOU are the coach playing "
                                f"{'White' if agent_col else 'Black'} AGAINST the "
                                f"user, who plays {'Black' if agent_col else 'White'}. "
-                               f"coach_move was ALREADY RUN — result: {out}\n"
+                               f"This is move {mvnum}. coach_move was ALREADY RUN — result: {out}\n"
                                f"{u_txt}\nBoard now:\n{agent._current_board()}\n"
                                f"Write ~120 words STARTING with the moves "
                                f"in SAN order: (1) the USER's move and what "
