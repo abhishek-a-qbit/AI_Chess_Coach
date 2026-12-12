@@ -68,6 +68,18 @@
   .swing.mistake { border-color:#a80; color:#ffcf8a; }
   .swing.inaccuracy { border-color:#aa6; color:#e8e08a; }
   #coachBtn.on { background:var(--accent); color:#fff; }
+  #setupbar { display:flex; gap:6px; align-items:center; flex-wrap:wrap;
+              background:#262626; border:1px solid #444; border-radius:8px;
+              padding:8px 10px; }
+  #setupbar select { background:#1a1a1a; color:#ddd; border:1px solid #555;
+              border-radius:6px; padding:5px 8px; font-size:.8rem; max-width:180px; }
+  #setupbar .lbl { color:#888; font-size:.75rem; }
+  #actions { display:flex; gap:6px; flex-wrap:wrap; }
+  #actions button { background:#2c2c2c; color:#cfe3ff; border:1px solid #555;
+              border-radius:14px; padding:5px 12px; font-size:.8rem; cursor:pointer; }
+  #actions button:hover { background:#3a3a3a; }
+  #actions button:disabled { opacity:.35; cursor:default; }
+  #actions button.on { background:var(--accent); color:#fff; border-color:var(--accent); }
 
   /* right: chat */
   #chatcol { flex:1 1 0; min-width:340px; height:100%; max-height:100%;
@@ -109,6 +121,33 @@
 </header>
 <main>
   <div id="left">
+    <div id="setupbar">
+      <span class="lbl">Mode</span>
+      <select id="modeSel">
+        <option value="free">Free analysis</option>
+        <option value="vs">Vs coach</option>
+        <option value="self">Self-play</option>
+      </select>
+      <span class="lbl">You play</span>
+      <select id="colorSel">
+        <option value="w">White</option>
+        <option value="b">Black</option>
+      </select>
+      <span class="lbl">Opening</span>
+      <select id="openSel"><option value="">— start position —</option></select>
+      <span class="lbl">Level</span>
+      <select id="levelSel"></select>
+      <button class="small" id="startBtn" style="background:var(--accent);color:#fff">Start</button>
+    </div>
+    <div id="actions">
+      <button id="coachMoveBtn" title="Engine plays its move">Coach move</button>
+      <button id="hintBtn2" title="Hint">Hint</button>
+      <button id="takebackBtn" title="Take back a move">Takeback</button>
+      <button id="pauseBtn" title="Pause self-play" style="display:none">⏸ Pause</button>
+      <button id="analyzeBtn" title="Analyze position">Analyze</button>
+      <button id="explainBtn" title="Explain last move">Explain</button>
+      <button id="quizBtn" title="Find-the-best-move exercise">Quiz me</button>
+    </div>
     <div id="boardrow">
       <div id="evalbar"><div id="evalfill"></div><div id="evaltext">–</div></div>
       <div id="boardwrap"><div id="board"></div>
@@ -163,6 +202,8 @@ let isBusy = false;
 let reviewedKey = null;   // game signature already auto-reviewed
 let agentColor = null;    // "w"/"b" when agent plays against the user
 let selfPlay = false;     // engine plays both sides
+let paused = false;       // self-play paused by user
+let level = "master";
 let gameOver = false;
 
 const boardEl = document.getElementById("board");
@@ -333,8 +374,16 @@ async function doMove(uci) {
   }
   const extra = d.status === "ok" ? "" : ` (${d.status})`;
   statusEl.textContent = `${d.san}${extra} — ${boardFen.split(" ")[1]==="w"?"White":"Black"} to move`;
-  if (agentColor) {
-    send("[opponent mode] your turn", {echo:false});   // agent moves + comments automatically
+  if (d.quiz) {
+    const q = d.quiz;
+    if (q.correct) {
+      addMsg("system", `✓ ${q.played} is good! Best was ${q.best}${q.best !== q.played ? ` — engine line: ${q.best_line}` : ""}`);
+    } else {
+      addMsg("system", `✗ ${q.played} loses ~${q.loss} pawns. Best was ${q.best} — ${q.best_line}`);
+    }
+  }
+  if (agentColor && !d.quiz) {
+    send("your move", {echo:false});   // agent moves + comments automatically
   } else if (coachMode) {
     send(`[coach mode] I just played ${d.san}. Use analyze_position and give brief feedback on whether it was a good move.`, {echo:false});
   }
@@ -353,7 +402,7 @@ document.getElementById("pgnBtn").onclick = async () => {
 };
 
 document.getElementById("undoBtn").onclick = async () => {
-  const r = await fetch("/api/undo", {method:"POST"});
+  const r = await fetch(`/api/undo?plies=${selfPlay ? 2 : 1}`, {method:"POST"});
   const d = await r.json();
   if (!r.ok) { document.getElementById("err").textContent = d.detail || "Nothing to undo"; return; }
   boardFen = d.fen; manualPos = !!d.manual; selSq = null; legalMap = null; clearArrow();
@@ -409,6 +458,13 @@ function gotoPly(n) {
   boardFen = game.fens[plyIdx];
   selSq = null; legalMap = null; clearArrow();
   renderBoard(boardFen); updateNav();
+  syncView();
+}
+
+function syncView() {
+  // tell the server which ply the user is looking at
+  fetch("/api/view", {method:"POST", headers:{"Content-Type":"application/json"},
+    body: JSON.stringify({ply: game ? plyIdx : null})}).catch(()=>{});
 }
 
 document.getElementById("toStart").onclick = () => gotoPly(0);
@@ -459,8 +515,9 @@ function stripThink(t) {
 
 async function send(text, opts) {
   opts = opts || {};
-  text = (text || document.getElementById("msgInput").value).trim();
-  if (!text) return;
+  if (opts.action) text = "";
+  else text = (text || document.getElementById("msgInput").value).trim();
+  if (!text && !opts.action) return;
   document.getElementById("msgInput").value = "";
   if (opts.echo !== false) addMsg("user", text);
   setBusy(true); document.getElementById("err").textContent = "";
@@ -471,7 +528,9 @@ async function send(text, opts) {
   try {
     const r = await fetch("/api/chat", {
       method:"POST", headers:{"Content-Type":"application/json"},
-      body: JSON.stringify({message:text, model:currentModel}),
+      body: JSON.stringify({message:text || "", model:currentModel,
+                             action: opts.action || null,
+                             view: game ? plyIdx : null}),
       signal: currentAbort.signal
     });
     if (!r.ok) {
@@ -528,9 +587,10 @@ async function send(text, opts) {
     currentAbort = null;
     setBusy(false);
     // self-play: chain the next engine move automatically until game over
-    if (selfPlay && !gameOver && !aborted) {
-      setTimeout(() => send("[self play] your turn", {echo:false}), 900);
+    if (selfPlay && !gameOver && !aborted && !paused) {
+      setTimeout(() => send("", {echo:false, action:"self_next"}), 900);
     }
+    updateActionBtns();
   }
 }
 
@@ -540,7 +600,10 @@ function applySnap(d) {
   manualPos = !!d.manual;
   agentColor = d.agent_color || null;
   if (d.self_play !== undefined) selfPlay = !!d.self_play;
+  if (d.paused !== undefined) paused = !!d.paused;
+  if (d.level) level = d.level;
   if (d.game_over !== undefined) gameOver = !!d.game_over;
+  paintSetup(); updateActionBtns();
   if (d.sans && d.sans.length) {
     // loaded PGN or a played game (vs coach / self-play) — populate move list
     game = {sans:d.sans, fens:d.fens, headers:d.headers||{}, opening:d.opening};
@@ -695,6 +758,71 @@ function speak(text) {
 speechSynthesis.getVoices();  // warm up async voice list
 document.addEventListener("click", () => speechSynthesis.getVoices(), {once:true});
 
+// ---------- game setup bar ----------
+let openingsList = [];
+fetch("/api/openings").then(r=>r.json()).then(d => {
+  openingsList = d.openings || [];
+  const os = document.getElementById("openSel");
+  os.innerHTML = '<option value="">— start position —</option>';
+  for (const o of openingsList) {
+    const op = document.createElement("option"); op.value = o; op.textContent = o;
+    os.appendChild(op);
+  }
+  const ls = document.getElementById("levelSel"); ls.innerHTML = "";
+  for (const l of (d.levels || [])) {
+    const op = document.createElement("option");
+    op.value = l.id; op.textContent = `${l.id} (${l.label})`; ls.appendChild(op);
+  }
+  if (d.state && d.state.level) { level = d.state.level; ls.value = level; }
+  if (d.state && d.state.agent_color) {
+    document.getElementById("colorSel").value = d.state.agent_color === "w" ? "b" : "w";
+  }
+});
+
+function paintSetup() {
+  const mode = selfPlay ? "self" : (agentColor ? "vs" : "free");
+  document.getElementById("modeSel").value = mode;
+  const cs = document.getElementById("colorSel");
+  cs.value = agentColor === "w" ? "b" : "w";   // user plays the opposite
+  const ls = document.getElementById("levelSel");
+  if ([...ls.options].some(o => o.value === level)) ls.value = level;
+}
+
+function updateActionBtns() {
+  const cm = document.getElementById("coachMoveBtn");
+  cm.style.display = (agentColor && !selfPlay) ? "" : "none";
+  cm.disabled = isBusy || gameOver;
+  document.getElementById("pauseBtn").style.display = selfPlay || paused ? "" : "none";
+  document.getElementById("pauseBtn").textContent = paused ? "▶ Resume" : "⏸ Pause";
+  document.getElementById("takebackBtn").disabled = isBusy;
+  document.getElementById("quizBtn").disabled = isBusy || gameOver;
+}
+
+function setupText() {
+  const mode = document.getElementById("modeSel").value;
+  const color = document.getElementById("colorSel").value;
+  const opening = document.getElementById("openSel").value;
+  const lvl = document.getElementById("levelSel").value || level;
+  let t = "new game";
+  if (mode === "self") t += ", self play";
+  else if (mode === "vs") t += ", you play " + (color === "w" ? "white" : "black");
+  if (opening) t += ", " + opening.toLowerCase();
+  if (lvl) t += ", " + lvl + " level";
+  return t;
+}
+document.getElementById("startBtn").onclick = () => send(setupText());
+
+// contextual action buttons → dedicated server actions
+document.getElementById("coachMoveBtn").onclick = () => send("", {echo:false, action:"coach_move"});
+document.getElementById("takebackBtn").onclick = () => send("", {echo:false, action:"takeback"});
+document.getElementById("pauseBtn").onclick = () =>
+  send("", {echo:false, action: paused ? "resume" : "pause"});
+document.getElementById("analyzeBtn").onclick = () => send("analyze this position");
+document.getElementById("explainBtn").onclick = () => send("", {echo:false, action:"explain_last"});
+document.getElementById("quizBtn").onclick = () => send("", {echo:false, action:"quiz"});
+document.getElementById("hintBtn2").onclick = () =>
+  document.getElementById("hintBtn").click();
+
 // ---------- model + reset ----------
 fetch("/api/models").then(r=>r.json()).then(d => {
   const sel = document.getElementById("model"); sel.innerHTML = "";
@@ -711,6 +839,7 @@ document.getElementById("resetBtn").onclick = async () => {
   await fetch("/api/reset", {method:"POST"});
   chatEl.innerHTML = "";
   addMsg("system", "New chat started — conversation and game history cleared. Board position kept.");
+  fetch("/api/state").then(r=>r.json()).then(d => { if (d) applySnap(d); }).catch(()=>{});
 };
 document.getElementById("refreshBtn").onclick = () => location.reload();
 document.getElementById("reloadBtn").onclick = async () => {
@@ -720,6 +849,11 @@ document.getElementById("reloadBtn").onclick = async () => {
 
 addMsg("assistant", "Hi! I'm your local chess coach. Upload a PGN with the 📎 button, paste a FEN into the chat, or click a suggestion below. I can analyze positions with Stockfish and explain them — everything stays on your machine.");
 renderBoard(boardFen); updateNav();
+// restore any in-progress game/mode after a page refresh
+fetch("/api/state").then(r=>r.json()).then(d => {
+  if (d && (d.sans || d.fen !== boardFen)) applySnap(d);
+}).catch(()=>{});
+updateActionBtns();
 </script>
 </body>
 </html>

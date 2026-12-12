@@ -56,7 +56,8 @@ def material_balance(board: chess.Board) -> str:
     # positive = side to move is up material
     if score == 0:
         return "Material is equal."
-    who = "side to move" if score > 0 else "opponent"
+    up_is_white = (score > 0) == (board.turn == chess.WHITE)
+    who = "White" if up_is_white else "Black"
     return f"Material: {who} is up {abs(score)} point(s)."
 
 
@@ -161,11 +162,81 @@ def detect_opening(ucis: list[str]) -> str | None:
     return None
 
 
+def _side(color: bool) -> str:
+    return "White" if color else "Black"
+
+
+def strategic_facts(board: chess.Board) -> list[str]:
+    """Deterministic positional features: pawns, files, development, space."""
+    notes = []
+    pawns = {c: board.pieces(chess.PAWN, c) for c in (chess.WHITE, chess.BLACK)}
+    for c in (chess.WHITE, chess.BLACK):
+        own, opp = pawns[c], pawns[not c]
+        files = {chess.square_file(s) for s in own}
+        isolated = sorted({chess.square_name(s) for s in own
+                           if not ({chess.square_file(s) - 1,
+                                    chess.square_file(s) + 1} & files)})
+        passed = []
+        for s in own:
+            f, r = chess.square_file(s), chess.square_rank(s)
+            ahead = [x for x in opp if abs(chess.square_file(x) - f) <= 1 and
+                     (chess.square_rank(x) > r if c else chess.square_rank(x) < r)]
+            if not ahead:
+                passed.append(chess.square_name(s))
+        if passed:
+            notes.append(f"{_side(c)} has passed pawn(s) on {', '.join(sorted(passed))}")
+        if isolated:
+            notes.append(f"{_side(c)} has isolated pawn(s) on {', '.join(isolated)}")
+        # space: own pawns on the opponent's half of the board
+        adv = sum(1 for s in own
+                  if (chess.square_rank(s) >= 4 if c else chess.square_rank(s) <= 3))
+        if adv >= 2:
+            notes.append(f"{_side(c)} has {adv} pawns past the centre line (space)")
+        if len(board.pieces(chess.BISHOP, c)) == 2 and \
+                len(board.pieces(chess.BISHOP, not c)) < 2:
+            notes.append(f"{_side(c)} has the bishop pair")
+        home = chess.BB_RANK_1 if c else chess.BB_RANK_8
+        undeveloped = [chess.square_name(s) for s in
+                       (board.pieces(chess.KNIGHT, c) | board.pieces(chess.BISHOP, c))
+                       if chess.BB_SQUARES[s] & home]
+        if undeveloped and board.fullmove_number <= 20:
+            notes.append(f"{_side(c)} minor pieces still undeveloped on "
+                         f"{', '.join(sorted(undeveloped))}")
+        ksq = board.king(c)
+        if ksq is not None:
+            kf = chess.square_file(ksq)
+            if kf >= 6:
+                notes.append(f"{_side(c)} king is castled/placed kingside "
+                             f"({chess.square_name(ksq)})")
+            elif kf <= 2:
+                notes.append(f"{_side(c)} king is on the queenside "
+                             f"({chess.square_name(ksq)})")
+            elif board.fullmove_number > 10:
+                notes.append(f"{_side(c)} king is still in the centre "
+                             f"({chess.square_name(ksq)})")
+        for rsq in board.pieces(chess.ROOK, c):
+            f = chess.square_file(rsq)
+            fmask = chess.BB_FILES[f]
+            if not (fmask & int(own)):
+                kind = "open" if not (fmask & int(opp)) else "half-open"
+                notes.append(f"{_side(c)} rook on {chess.square_name(rsq)} is on "
+                             f"a {kind} file")
+    # mobility as a rough activity measure
+    mob = {board.turn: board.legal_moves.count()}
+    other = board.copy(stack=False)
+    other.turn = not board.turn
+    mob[other.turn] = other.pseudo_legal_moves.count()
+    notes.append(f"Mobility (legal moves): White {mob[chess.WHITE]}, "
+                 f"Black {mob[chess.BLACK]}")
+    return notes
+
+
 def gather_facts(board: chess.Board) -> list[str]:
     facts = [material_balance(board)]
     facts += hanging_pieces(board)
     facts += king_safety(board)
     facts += pawn_structure(board)
+    facts += strategic_facts(board)
     if board.is_checkmate():
         facts.append("Checkmate on the board.")
     elif board.is_stalemate():
@@ -300,3 +371,38 @@ def main():
 
 if __name__ == "__main__":
     main()
+
+
+def board_vision(board: chess.Board) -> str:
+    """Compact spatial snapshot of the board for the LLM.
+
+    8x8 grid with file/rank coordinates; uppercase = White, lowercase =
+    Black, '.' = empty. Followed by a status line (turn, castling,
+    en passant, check). This is the 'eye' — pair it with gather_facts.
+    """
+    out = ["   a b c d e f g h      (a1/h8 are DARK squares, h1/a8 light)"]
+    for r in range(8, 0, -1):
+        row = []
+        for f in range(8):
+            p = board.piece_at(chess.square(f, r - 1))
+            row.append(p.symbol() if p else ".")
+        out.append(f"{r}  " + " ".join(row))
+    out.append("   a b c d e f g h")
+    cr = board.castling_rights
+    castling = "".join(c for c, bit in
+                       (("K", chess.BB_H1), ("Q", chess.BB_A1),
+                        ("k", chess.BB_H8), ("q", chess.BB_A8))
+                       if cr & bit) or "-"
+    ep = chess.square_name(board.ep_square) if board.ep_square else "-"
+    status = (f"Turn: {'White' if board.turn else 'Black'} | "
+              f"Castling: {castling} | En passant: {ep} | "
+              f"Check: {'YES' if board.is_check() else 'no'} | "
+              f"Move {board.fullmove_number}")
+    if board.is_checkmate():
+        status += " | CHECKMATE"
+    elif board.is_stalemate():
+        status += " | STALEMATE"
+    elif board.is_game_over():
+        status += " | GAME OVER"
+    out += ["", status]
+    return "\n".join(out)

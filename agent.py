@@ -58,13 +58,97 @@ CTX: dict = {
     "self_play": False,   # agent plays both sides, narrating
     "played": None,       # {"sans": [...], "fens": [...], "headers": {...}}
                          # recorded game for moves played this session
+    "level": "master",    # coach playing strength (see LEVELS)
+    "view": None,         # ply being browsed in the played game (None = live)
+    "quiz": None,         # active "find the best move" exercise
+    "last_quiz": None,    # result of the last exercise (for explanations)
+    "last_user_move": None,
 }
+
+# Coach playing strength → Stockfish UCI options ({} = full strength)
+LEVELS = {
+    "beginner": {"Skill Level": 0},
+    "club": {"UCI_LimitStrength": True, "UCI_Elo": 1500},
+    "advanced": {"UCI_LimitStrength": True, "UCI_Elo": 2000},
+    "master": {},
+}
+LEVEL_LABELS = {"beginner": "~800 Elo", "club": "~1500 Elo",
+                "advanced": "~2000 Elo", "master": "full strength"}
+
+
+def set_level(level: str) -> str:
+    """Set the coach's playing strength; returns a confirmation."""
+    level = (level or "").strip().lower()
+    aliases = {"easy": "beginner", "normal": "club", "medium": "club",
+               "hard": "advanced", "strong": "advanced",
+               "best": "master", "stockfish": "master", "max": "master"}
+    level = aliases.get(level, level)
+    if level not in LEVELS:
+        return (f"Unknown level '{level}'. Choices: "
+                f"{', '.join(LEVELS)}.")
+    CTX["level"] = level
+    return f"Coach strength set to {level} ({LEVEL_LABELS[level]})."
 
 
 # ---------------------------------------------------------------- context helpers
 
 def _current_board() -> chess.Board:
     return chess.Board(CTX["fen"])
+
+
+def _active_game():
+    """The game being worked on: an uploaded PGN, else the session game."""
+    g = CTX.get("game") or CTX.get("played")
+    return g if g and g.get("sans") else None
+
+
+def _view_ply():
+    """Half-move index the user is looking at (len(sans) = latest)."""
+    g = _active_game()
+    if not g:
+        return None
+    if CTX.get("game"):
+        return CTX["ply"] if CTX["ply"] is not None else None
+    v = CTX.get("view")
+    return v if v is not None and 0 <= v < len(g["sans"]) else len(g["sans"])
+
+
+def _view_board() -> chess.Board:
+    """Board the user is LOOKING at — analysis questions refer to this."""
+    p = CTX.get("played")
+    v = CTX.get("view")
+    if not CTX.get("game") and p and v is not None and 0 <= v < len(p["fens"]) - 1:
+        return chess.Board(p["fens"][v])
+    return _current_board()
+
+
+def set_view(view_ply) -> None:
+    """Sync the server with the ply the UI is showing."""
+    g = CTX.get("game")
+    if g:
+        if view_ply is not None and 0 <= int(view_ply) <= len(g["sans"]) \
+                and view_ply != CTX["ply"] and CTX["ply"] is not None:
+            goto_ply.func(int(view_ply))
+        return
+    p = CTX.get("played")
+    if p and view_ply is not None and 0 <= int(view_ply) < len(p["sans"]):
+        CTX["view"] = int(view_ply)
+    else:
+        CTX["view"] = None
+
+
+def _result_header(board: chess.Board) -> None:
+    if board.is_game_over() and CTX.get("played"):
+        w = board.outcome().winner
+        CTX["played"]["headers"]["Result"] = (
+            "1-0" if w == chess.WHITE else "0-1" if w == chess.BLACK
+            else "1/2-1/2")
+
+
+def _fmt_score(score) -> str:
+    s = score.white()
+    return (f"mate in {s.mate()}" if s.is_mate()
+            else f"{(s.score() or 0) / 100:+.1f}")
 
 
 def load_pgn_text(pgn_text: str) -> dict:
@@ -97,22 +181,31 @@ def coach_move(movetime_ms: int = 300) -> str:
     sf = _sf()
     if not sf:
         return "Stockfish not found — cannot move."
+    if board.is_game_over():
+        return "The game is over — no move to make."
     mover = "White" if board.turn == chess.WHITE else "Black"
+    level = CTX.get("level") or "master"
     with chess.engine.SimpleEngine.popen_uci(sf) as engine:
         infos = engine.analyse(board, chess.engine.Limit(time=movetime_ms / 1000),
                                multipv=3)
         if not isinstance(infos, list):
             infos = [infos]
-        alts = []
-        for e in infos[1:]:
-            if e.get("pv"):
-                s = e["score"].white()
-                cp = s.score() if not s.is_mate() else (9000 if s.score() > 0 else -9000)
-                alts.append(f"{board.san(e['pv'][0])} ({(cp or 0)/100:+.1f})")
-        best = infos[0]["pv"][0] if infos[0].get("pv") else None
-        if best is None:
+        top = infos[0]["pv"][0] if infos[0].get("pv") else None
+        if top is None:
             return "Engine returned no move."
+        best = top
+        if LEVELS.get(level):
+            # weaker coach: let Stockfish's own strength limiter pick the move
+            engine.configure(LEVELS[level])
+            best = engine.play(board, chess.engine.Limit(
+                time=movetime_ms / 1000)).move or top
+            engine.configure({"UCI_LimitStrength": False, "Skill Level": 20})
+        alts = [f"{board.san(e['pv'][0])} ({_fmt_score(e['score'])})"
+                for e in infos if e.get("pv") and e["pv"][0] != best]
         san = board.san(best)
+        top_note = ("" if best == top else
+                    f" (playing at {level} strength — the engine's top choice "
+                    f"was {board.san(top)})")
         pre_fen = board.fen()
         CTX["stack"].append(CTX["fen"])
         board.push(best)
@@ -135,76 +228,252 @@ def coach_move(movetime_ms: int = 300) -> str:
             replies, ev = [], "?"
     CTX["fen"] = board.fen()
     CTX["ply"] = None
+    CTX["view"] = None
     CTX["demo"] = [pre_fen, board.fen()]
     _record_move(san)
-    if board.is_game_over() and CTX["played"]:
-        w = board.outcome().winner
-        CTX["played"]["headers"]["Result"] = (
-            "1-0" if w == chess.WHITE else "0-1" if w == chess.BLACK
-            else "1/2-1/2")
-    tail = " Checkmate!" if board.is_checkmate() else " (check)" if board.is_check() else ""
+    _result_header(board)
+    tail = (" Checkmate!" if board.is_checkmate() else
+            " Stalemate." if board.is_stalemate() else
+            " Draw." if board.is_game_over() else
+            " (check)" if board.is_check() else "")
     opp = "Black" if mover == "White" else "White"
-    return (f"{mover} played {san}.{tail} Eval now {ev} (positive favors White). "
+    num = chess.Board(pre_fen).fullmove_number
+    label = f"{num}. " if mover == "White" else f"{num}..."
+    return (f"{mover} played {label}{san}.{tail}{top_note} Eval now {ev} "
+            f"(positive favors White). "
             f"{opp}'s best replies: {', '.join(replies) if replies else 'none'}. "
             f"Other options {mover} had: {', '.join(alts) if alts else 'none'}.")
 
 
-# First two plies of common openings (White move, Black reply) for setup requests
-OPENING_BOOK = {
-    "sicilian dragon": ["e4", "c5", "Nf3", "d6", "d4", "cxd4", "Nxd4",
-                        "Nf6", "Nc3", "g6"],
-    "sicilian najdorf": ["e4", "c5", "Nf3", "d6", "d4", "cxd4", "Nxd4",
-                         "Nf6", "Nc3", "a6"],
-    "sicilian scheveningen": ["e4", "c5", "Nf3", "d6", "d4", "cxd4", "Nxd4",
-                              "Nf6", "Nc3", "e6"],
-    "sicilian classical": ["e4", "c5", "Nf3", "d6", "d4", "cxd4", "Nxd4",
-                           "Nf6", "Nc3", "Nc6"],
-    "sicilian accelerated": ["e4", "c5", "Nf3", "Nc6"],
-    "sicilian sveshnikov": ["e4", "c5", "Nf3", "Nc6", "d4", "cxd4", "Nxd4",
-                            "Nf6", "Nc3", "e5"],
-    # bare variation names (unambiguous without "sicilian")
-    "dragon": ["e4", "c5", "Nf3", "d6", "d4", "cxd4", "Nxd4", "Nf6",
-               "Nc3", "g6"],
-    "najdorf": ["e4", "c5", "Nf3", "d6", "d4", "cxd4", "Nxd4", "Nf6",
-                "Nc3", "a6"],
-    "scheveningen": ["e4", "c5", "Nf3", "d6", "d4", "cxd4", "Nxd4", "Nf6",
-                     "Nc3", "e6"],
-    "classical sicilian": ["e4", "c5", "Nf3", "d6", "d4", "cxd4", "Nxd4",
-                           "Nf6", "Nc3", "Nc6"],
-    "accelerated sicilian": ["e4", "c5", "Nf3", "Nc6"],
-    "sveshnikov": ["e4", "c5", "Nf3", "Nc6", "d4", "cxd4", "Nxd4",
-                   "Nf6", "Nc3", "e5"],
-    "sicilian": ["e4", "c5"], "sicillian": ["e4", "c5"],
-    "french": ["e4", "e6"], "caro": ["e4", "c6"], "caro-kann": ["e4", "c6"],
-    "scandinavian": ["e4", "d5"], "pirc": ["e4", "d6"], "modern": ["e4", "d6"],
-    "aleph zero": ["e4", "g6"], "king's indian": ["d4", "Nf6"],
-    "kid": ["d4", "Nf6"], "kings indian": ["d4", "Nf6"],
-    "queens indian": ["d4", "Nf6"], "queen's indian": ["d4", "Nf6"],
-    "grunfeld": ["d4", "Nf6"], "benoni": ["d4", "Nf6"],
-    "english": ["c4"], "queens gambit": ["d4", "d5"],
-    "london": ["d4", "d5"], "colle": ["d4", "d5"],
-    "ruy lopez": ["e4", "e5"], "italian": ["e4", "e5"],
-    "scotch": ["e4", "e5"], "petrov": ["e4", "e5"], "ruyak": ["e4", "e5"],
-    "reti": ["Nf3"], "benko": ["d4", "Nf6"], "catalan": ["d4", "Nf6"],
-    "nimzo indian": ["d4", "Nf6"], "bogo indian": ["d4", "Nf6"],
-    "trompowsky": ["d4"], "hippopotamus": ["e4", "a6"],
-}
+# Main-line move orders: (display name, extra aliases, SAN moves).
+_OPEN_SIC = "e4 c5 Nf3 d6 d4 cxd4 Nxd4 Nf6 Nc3"
+OPENING_LINES = [
+    ("Sicilian Najdorf", ["najdorf"], f"{_OPEN_SIC} a6"),
+    ("Sicilian Dragon", ["dragon"], f"{_OPEN_SIC} g6"),
+    ("Sicilian Scheveningen", ["scheveningen"], f"{_OPEN_SIC} e6"),
+    ("Sicilian Classical", ["classical sicilian"], f"{_OPEN_SIC} Nc6"),
+    ("Sicilian Sveshnikov", ["sveshnikov"],
+     "e4 c5 Nf3 Nc6 d4 cxd4 Nxd4 Nf6 Nc3 e5"),
+    ("Accelerated Dragon", ["accelerated sicilian", "sicilian accelerated"],
+     "e4 c5 Nf3 Nc6 d4 cxd4 Nxd4 g6"),
+    ("Alapin Sicilian", ["alapin", "c3 sicilian"], "e4 c5 c3 Nf6 e5 Nd5"),
+    ("Sicilian Defense", ["sicilian"], "e4 c5 Nf3"),
+    ("Ruy Lopez", ["spanish", "ruy"], "e4 e5 Nf3 Nc6 Bb5 a6 Ba4 Nf6 O-O Be7"),
+    ("Berlin Defense", ["berlin"], "e4 e5 Nf3 Nc6 Bb5 Nf6 O-O Nxe4"),
+    ("Italian Game", ["italian", "giuoco piano"], "e4 e5 Nf3 Nc6 Bc4 Bc5 c3 Nf6 d3"),
+    ("Two Knights Defense", ["two knights"], "e4 e5 Nf3 Nc6 Bc4 Nf6"),
+    ("Scotch Game", ["scotch"], "e4 e5 Nf3 Nc6 d4 exd4 Nxd4"),
+    ("Petrov Defense", ["petrov", "petroff", "russian defense"], "e4 e5 Nf3 Nf6"),
+    ("King's Gambit", ["kings gambit"], "e4 e5 f4 exf4"),
+    ("Vienna Game", ["vienna"], "e4 e5 Nc3 Nf6"),
+    ("French Winawer", ["winawer"], "e4 e6 d4 d5 Nc3 Bb4"),
+    ("French Advance", ["advance french"], "e4 e6 d4 d5 e5 c5"),
+    ("French Defense", ["french"], "e4 e6 d4 d5"),
+    ("Caro-Kann Advance", ["advance caro"], "e4 c6 d4 d5 e5 Bf5"),
+    ("Caro-Kann Defense", ["caro kann", "caro"], "e4 c6 d4 d5 Nc3 dxe4 Nxe4 Bf5"),
+    ("Scandinavian Defense", ["scandinavian", "center counter"],
+     "e4 d5 exd5 Qxd5 Nc3 Qa5"),
+    ("Pirc Defense", ["pirc"], "e4 d6 d4 Nf6 Nc3 g6"),
+    ("Modern Defense", ["modern"], "e4 g6 d4 Bg7"),
+    ("Alekhine Defense", ["alekhine"], "e4 Nf6 e5 Nd5"),
+    ("Queen's Gambit Declined", ["qgd", "queens gambit declined"],
+     "d4 d5 c4 e6 Nc3 Nf6"),
+    ("Queen's Gambit Accepted", ["qga", "queens gambit accepted"], "d4 d5 c4 dxc4"),
+    ("Slav Defense", ["slav"], "d4 d5 c4 c6"),
+    ("Queen's Gambit", ["queens gambit"], "d4 d5 c4"),
+    ("London System", ["london"], "d4 d5 Bf4 Nf6 e3 e6 Nf3"),
+    ("King's Indian Defense", ["kings indian", "kid"],
+     "d4 Nf6 c4 g6 Nc3 Bg7 e4 d6 Nf3 O-O"),
+    ("Grunfeld Defense", ["grunfeld", "gruenfeld"], "d4 Nf6 c4 g6 Nc3 d5"),
+    ("Nimzo-Indian Defense", ["nimzo indian", "nimzo"], "d4 Nf6 c4 e6 Nc3 Bb4"),
+    ("Queen's Indian Defense", ["queens indian"], "d4 Nf6 c4 e6 Nf3 b6"),
+    ("Modern Benoni", ["benoni"], "d4 Nf6 c4 c5 d5 e6"),
+    ("Benko Gambit", ["benko"], "d4 Nf6 c4 c5 d5 b5"),
+    ("Catalan Opening", ["catalan"], "d4 Nf6 c4 e6 g3 d5 Bg2"),
+    ("Dutch Defense", ["dutch"], "d4 f5"),
+    ("Trompowsky Attack", ["trompowsky", "trompo"], "d4 Nf6 Bg5"),
+    ("English Opening", ["english"], "c4 e5 Nc3 Nf6"),
+    ("Reti Opening", ["reti"], "Nf3 d5 c4"),
+    ("King's Indian Attack", ["kings indian attack", "kia"], "Nf3 d5 g3 Nf6 Bg2"),
+    ("Bird Opening", ["bird"], "f4 d5"),
+]
 
 
-def setup_opening(message: str):
-    """Detect 'play the Sicilian as black' style requests.
+def _norm(text: str) -> str:
+    t = text.lower().replace("ü", "u").replace("'", "").replace("’", "")
+    t = t.replace("-", " ").replace("sicillian", "sicilian")
+    return re.sub(r"\s+", " ", t)
 
-    Returns list of SAN moves to play, or None. Only fires when the user
-    asks to play/start an opening (not when merely mentioning one).
-    """
-    text = message.lower().replace("sicillian", "sicilian")
-    if not re.search(r"\b(?:play|use|choose|pick|start|try|go\s+for|be\s+in)\b",
-                     text):
-        return None
-    for name in sorted(OPENING_BOOK, key=len, reverse=True):
-        if re.search(rf"\b{re.escape(name)}\b", text):
-            return OPENING_BOOK[name]
+
+def _opening_aliases():
+    out = []
+    for name, aliases, moves in OPENING_LINES:
+        for a in [_norm(name)] + [_norm(x) for x in aliases]:
+            out.append((a, name, moves.split()))
+    return sorted(out, key=lambda x: -len(x[0]))
+
+
+_ALIASES = _opening_aliases()
+
+
+def find_opening(text: str):
+    """(display name, SAN list) for the most specific opening named in text."""
+    t = _norm(text)
+    for alias, name, moves in _ALIASES:
+        if re.search(rf"\b{re.escape(alias)}\b", t):
+            return name, moves
     return None
+
+
+def opening_by_name(name: str):
+    for n, _a, moves in OPENING_LINES:
+        if n == name:
+            return n, moves.split()
+    return find_opening(name or "")
+
+
+def list_openings() -> list[str]:
+    return [n for n, _a, _m in OPENING_LINES]
+
+
+def new_game(mode: str = "free", user_color: str = "w", opening=None,
+             level=None) -> str:
+    """Start a fresh game from the initial position.
+
+    mode: "vs" (user vs coach), "self" (coach vs itself), "free" (explore).
+    Plays the opening's main line (if any), records it, and returns a summary.
+    """
+    CTX.update({"game": None, "played": None, "fen": chess.STARTING_FEN,
+                "ply": None, "stack": [], "view": None, "quiz": None,
+                "last_user_move": None, "demo": None, "paused": False})
+    if level in LEVELS:
+        CTX["level"] = level
+    CTX["self_play"] = mode == "self"
+    CTX["agent_color"] = ((chess.BLACK if user_color == "w" else chess.WHITE)
+                          if mode == "vs" else None)
+    played = ""
+    op = opening_by_name(opening) if opening else None
+    if op:
+        played = play_moves_san(op[1])
+    CTX["played"] = CTX["played"] or {"sans": [], "fens": [chess.STARTING_FEN],
+                                      "headers": {}}
+    lvl = CTX["level"].title()
+    h = CTX["played"]["headers"]
+    h.update({"Event": "Chess Coach session", "Result": "*"})
+    if mode == "vs":
+        you, coachname = "You", f"Coach ({lvl})"
+        h["White"], h["Black"] = ((you, coachname) if user_color == "w"
+                                  else (coachname, you))
+    elif mode == "self":
+        h["White"] = h["Black"] = f"Coach ({lvl})"
+    else:
+        h["White"], h["Black"] = "White", "Black"
+    if op:
+        h["Opening"] = op[0]
+    desc = {"vs": f"you vs the coach ({lvl}), you play "
+                  f"{'White' if user_color == 'w' else 'Black'}",
+            "self": f"the coach plays itself ({lvl})",
+            "free": "free analysis"}.get(mode, mode)
+    return (f"New game: {desc}." +
+            (f" Opening: {op[0]} — {played}." if op else ""))
+
+
+_SELF_PLAY = re.compile(
+    r"\bself ?play\b|\bplay (?:against |with )?yourself\b|\bboth sides\b|"
+    r"\bcoach vs coach\b|\byou play (?:each other|both)\b")
+_STOP_PLAY = re.compile(
+    r"\b(?:stop|end|halt|pause|quit)\b.{0,20}\b(?:self ?play|game|playing)\b"
+    r"|\bstop playing\b")
+_MOVE_NOW = re.compile(
+    r"\byour (?:turn|move)\b|\byou (?:to )?(?:move|play|go)\b"
+    r"|\bmove for (?:me|us|white|black)\b|\bmake (?:a|your|the) move\b"
+    r"|\bcoach move\b|\bengine move\b")
+_NEW_GAME = re.compile(
+    r"\bnew game\b|\brestart\b|\bstart (?:a |an |the )?(?:new )?game\b"
+    r"|\breset (?:the )?(?:board|game)\b")
+
+
+def parse_game_request(message: str) -> dict | None:
+    """Parse a free-text request into game-setup intents.
+
+    Returns a dict with any of: mode ("self"/"vs"/"stop"), user_color
+    ("w"/"b"), opening (display name), level, fresh (explicit new game),
+    move_now (engine should move). None if the message asks for none of these.
+    """
+    t = _norm(message)
+    req = {}
+    if _STOP_PLAY.search(t):
+        req["mode"] = "stop"
+    elif _SELF_PLAY.search(t):
+        req["mode"] = "self"
+    # colors — "as black"/"you play white" sets the USER's side
+    if re.search(r"\b(?:i|me)\b.{0,12}\b(?:am |will be |play(?:ing)? )?(?:as )?black\b"
+                 r"|\bas black\b|\buser (?:is |as )?black\b", t):
+        req["user_color"] = "b"
+    elif re.search(r"\b(?:i|me)\b.{0,12}\b(?:am |will be |play(?:ing)? )?(?:as )?white\b"
+                   r"|\bas white\b|\buser (?:is |as )?white\b", t):
+        req["user_color"] = "w"
+    if re.search(r"\byou(?:r| play| are| take| be)? ?(?:the )?white\b", t) and \
+            "user_color" not in req:
+        req["user_color"] = "b"   # "you play white" → user is black
+    elif re.search(r"\byou(?:r| play| are| take| be)? ?(?:the )?black\b", t) and \
+            "user_color" not in req:
+        req["user_color"] = "w"
+    if req.get("mode") != "self" and ("user_color" in req or re.search(
+            r"\bplay (?:against|with|vs\.?) (?:the )?(?:coach|you|engine)\b", t)):
+        req["mode"] = "vs"
+    m = re.search(r"\b(beginner|easy|club|normal|medium|intermediate|advanced"
+                  r"|hard|master|strong|best|full strength)\b", t)
+    if m:
+        alias = {"easy": "beginner", "normal": "club", "medium": "club",
+                 "intermediate": "club", "hard": "advanced",
+                 "strong": "advanced", "best": "master",
+                 "full strength": "master"}
+        req["level"] = alias.get(m.group(1), m.group(1))
+    op = find_opening(t)
+    if op:
+        req["opening"] = op[0]
+    if _MOVE_NOW.search(t):
+        req["move_now"] = True
+    if _NEW_GAME.search(t):
+        req["fresh"] = True
+    # a named opening with a play verb is a setup request even w/o "new game"
+    if req.get("opening") and re.search(
+            r"\bplay|set ?up|use|try|practice|learn|show\b", t):
+        req["fresh"] = True
+    return req or None
+
+
+def apply_game_request(req: dict) -> list[str]:
+    """Apply a parsed request to CTX; returns notes about what changed."""
+    notes = []
+    if req.get("mode") == "stop":
+        CTX["self_play"] = False
+        notes.append("self-play stopped")
+    if req.get("level"):
+        notes.append(set_level(req["level"]))
+    if req.get("fresh"):
+        mode = req.get("mode") or ("vs" if req.get("user_color") else "free")
+        notes.append(new_game(mode=mode,
+                              user_color=req.get("user_color", "w"),
+                              opening=req.get("opening")))
+        if mode == "self":
+            notes.append("self-play on")
+        return notes
+    if req.get("mode") == "self":
+        CTX["self_play"] = True
+        CTX["agent_color"] = None
+        notes.append("self-play on")
+    elif req.get("user_color"):
+        CTX["self_play"] = False
+        CTX["agent_color"] = (chess.BLACK if req["user_color"] == "w"
+                              else chess.WHITE)
+        notes.append(f"coach plays "
+                     f"{'Black' if req['user_color'] == 'w' else 'White'}")
+    elif req.get("mode") == "vs" and CTX.get("agent_color") is None:
+        CTX["agent_color"] = chess.BLACK
+        notes.append("coach plays Black")
+    return notes
 
 
 def play_moves_san(sans: list) -> str:
@@ -221,107 +490,351 @@ def play_moves_san(sans: list) -> str:
         board.push(m)
         played.append(san)
         demo_fens.append(board.fen())
+        CTX["fen"] = board.fen()
         _record_move(san)
     CTX["fen"] = board.fen()
     CTX["ply"] = None
+    CTX["view"] = None
     CTX["demo"] = demo_fens or None
-    if board.is_game_over() and CTX["played"]:
-        w = board.outcome().winner
-        CTX["played"]["headers"]["Result"] = (
-            "1-0" if w == chess.WHITE else "0-1" if w == chess.BLACK
-            else "1/2-1/2")
+    _result_header(board)
     return " ".join(played) if played else "could not play the opening"
 
 
-def opponent_setup(message: str):
-    """Detect role setup ('you play white' / 'I play as black'); set CTX color."""
-    text = message.lower()
-    col = None
-    m = re.search(r"\brole\s+of\s+(white|black)\b|\byou(?:'re| are| play|"
-                  r" take)?\s*(?:as\s+|the\s+)?(white|black)\b", text)
-    if m:
-        w = m.group(1) or m.group(2)
-        col = chess.WHITE if w == "white" else chess.BLACK
-    m2 = re.search(r"\bi(?:'m| am)?\s*(?:playing\s+)?as\s+(white|black)\b", text)
-    if m2 and col is None:
-        col = chess.BLACK if m2.group(1) == "white" else chess.WHITE
-    if re.search(r"\bself[\s-]?play\b|\bplay\s+(?:against\s+)?yourself\b|"
-                 r"\bboth\s+sides\b|\bcoach\s+vs\s+coach\b", text):
-        CTX["self_play"] = True
-        CTX["agent_color"] = None
+def _last_move_label():
+    """('White'|'Black', '12...Nf6') for the move leading to the viewed board."""
+    g, v = _active_game(), _view_ply()
+    if not g or not v or (CTX.get("game") and CTX["ply"] is None):
         return None
-    if re.search(r"\b(?:stop|end|quit)\s+(?:the\s+)?(?:self[\s-]?play|game)\b", text):
-        CTX["self_play"] = False
-    if col is not None:
-        CTX["agent_color"] = col
-    return CTX.get("agent_color")
+    san = g["sans"][v - 1]
+    num = (v + 1) // 2
+    return ("White", f"{num}. {san}") if v % 2 == 1 else ("Black", f"{num}...{san}")
 
 
-_OPPONENT_TURN = re.compile(
-    r"\byour\s+(?:turn|move)\b|\byou\s+(?:to\s+move|should\s+move|play|move|go)\b"
-    r"|\bmove\s+for\s+(?:me|us|white|black)\b", re.I)
-
-
-_ANALYSIS_INTENT = re.compile(
-    r"analy|explain|position|evaluat|\beval\b|best\s+move|what\s+(?:should|move)"
-    r"|how\s+(?:should|to\s+play)|suggest|pawn|knight|bishop|rook|queen|square"
-    r"|plan|benefit|advantage|idea|strateg|long.?term|goal|threat|pawn\s+chain"
-    r"|weakness|strong|attack|defen", re.I)
-
-
-def wants_analysis(message: str) -> bool:
-    return bool(_ANALYSIS_INTENT.search(message))
-
-
-def position_brief(movetime_ms: int = 300) -> str:
-    """Deterministic facts + engine lines for the current position."""
-    board = _current_board()
-    out = [f"FEN: {board.fen()}",
-           f"Side to move: {'White' if board.turn else 'Black'}"]
-    # last played move, if any (played game or loaded PGN)
-    lm = None
-    if CTX.get("played") and CTX["played"]["sans"]:
-        lm = CTX["played"]["sans"][-1]
-    elif CTX.get("game") and CTX.get("ply"):
-        g = CTX["game"]
-        if 0 < CTX["ply"] <= len(g["sans"]):
-            lm = g["sans"][CTX["ply"] - 1]
+def position_brief(movetime_ms: int = 300, multipv: int = 3) -> str:
+    """Deterministic facts + engine lines for the position being viewed."""
+    board = _view_board()
+    out = ["BOARD (uppercase=White, lowercase=Black, .=empty):",
+           coach.board_vision(board),
+           f"Side to move: {'White' if board.turn else 'Black'} "
+           f"(move {board.fullmove_number})"]
+    lm = _last_move_label()
     if lm:
-        if CTX.get("played"):
-            last_white = len(CTX["played"]["sans"]) % 2 == 1
-        else:
-            last_white = (CTX.get("ply") or 0) % 2 == 1
-        out.append(f"Last move played: {'White' if last_white else 'Black'} {lm}")
+        out.append(f"Last move played: {lm[0]} {lm[1]}")
     out += ["Pieces:", _placement(board), "", "Facts:"]
     out += [f"- {f}" for f in coach.gather_facts(board)]
     sf = _sf()
-    if sf:
+    if sf and not board.is_game_over():
         try:
-            lines = coach.analyze(board, sf, int(movetime_ms), multipv=2)
-            out.append("\nEngine lines:")
+            lines = coach.analyze(board, sf, int(movetime_ms), multipv=multipv)
+            out.append("\nEngine lines (eval + favors White):")
             out += [f"{l['rank']}. [{l['eval']}] {l['pv']}" for l in lines]
         except Exception as e:
             out.append(f"engine error: {e}")
-    else:
+    elif not sf:
         out.append("(Stockfish not found)")
     return "\n".join(out)
 
 
-def wants_agent_move(message: str) -> bool:
-    """True if the message asks the agent to make its move."""
-    return bool(_OPPONENT_TURN.search(message))
+def threats(movetime_ms: int = 300) -> str:
+    """What the side NOT to move threatens if given a free move (null move)."""
+    board = _view_board()
+    mover = "White" if board.turn else "Black"
+    opp = "Black" if board.turn else "White"
+    out = ["BOARD:", coach.board_vision(board), "",
+           f"{mover} to move. Threat check for {opp}'s ideas:"]
+    facts = coach.hanging_pieces(board) + coach.king_safety(board)
+    out += [f"- {f}" for f in facts] or ["- no hanging pieces / checks"]
+    sf = _sf()
+    if not sf:
+        return "\n".join(out + ["(Stockfish not found)"])
+    with chess.engine.SimpleEngine.popen_uci(sf) as engine:
+        base = _eval_one(board, engine, movetime_ms)
+        if board.is_check():
+            out.append(f"- {mover} is in check and must respond to it.")
+        else:
+            nb = board.copy(stack=False)
+            nb.push(chess.Move.null())
+            info = engine.analyse(nb, chess.engine.Limit(time=movetime_ms / 1000))
+            if info.get("pv"):
+                after = _eval_one(nb, engine, movetime_ms)
+                gain = (after - base) if opp == "White" else (base - after)
+                line = nb.variation_san(info["pv"][:4])
+                verdict = ("a SERIOUS threat" if gain >= 1.5 else
+                           "a real threat" if gain >= 0.6 else
+                           "no major threat")
+                out.append(f"- If {mover} passed, {opp} would play {line} "
+                           f"(gains {gain:+.1f} pawns) → {verdict}.")
+        checks = [board.san(m) for m in board.legal_moves if board.gives_check(m)]
+        caps = [board.san(m) for m in board.legal_moves if board.is_capture(m)]
+        out.append(f"- {mover}'s forcing options: checks {', '.join(checks[:6]) or 'none'}; "
+                   f"captures {', '.join(caps[:8]) or 'none'}")
+    return "\n".join(out)
+
+
+def demo_line(sans=None, plies: int = 8, movetime_ms: int = 400) -> str:
+    """Animate a line from the viewed board WITHOUT changing the real game.
+
+    sans=None → the engine's best line. Returns analysis of where it leads.
+    """
+    board = _view_board()
+    start = board.copy()
+    sf = _sf()
+    moves = []
+    if sans:
+        for tok in sans[:16]:
+            tok = tok.strip().rstrip("+#!?")
+            try:
+                m = board.parse_san(tok)
+            except ValueError:
+                try:
+                    m = chess.Move.from_uci(tok)
+                    if m not in board.legal_moves:
+                        break
+                except ValueError:
+                    break
+            moves.append(m)
+            board.push(m)
+    elif sf:
+        with chess.engine.SimpleEngine.popen_uci(sf) as engine:
+            info = engine.analyse(board, chess.engine.Limit(time=movetime_ms / 1000))
+        for m in (info.get("pv") or [])[:plies]:
+            moves.append(m)
+            board.push(m)
+    if not moves:
+        return "Could not play that line from this position (illegal or unparsable)."
+    frames, b = [], start.copy()
+    for m in moves:
+        b.push(m)
+        frames.append(b.fen())
+    CTX["demo"] = frames   # the UI animates, then returns to the real position
+    out = [f"Line shown on the board: {start.variation_san(moves)}",
+           "Position at the END of the line:",
+           coach.board_vision(board), _placement(board), "Facts:"]
+    out += [f"- {f}" for f in coach.gather_facts(board)]
+    if sf and not board.is_game_over():
+        with chess.engine.SimpleEngine.popen_uci(sf) as engine:
+            e0 = _eval_one(start, engine, movetime_ms)
+            e1 = _eval_one(board, engine, movetime_ms)
+            info = engine.analyse(board, chess.engine.Limit(time=movetime_ms / 1000))
+        out.append(f"Eval before the line {e0:+.1f}, after it {e1:+.1f} "
+                   f"(+ favors White).")
+        if info.get("pv"):
+            out.append(f"Best continuation from there: "
+                       f"{board.variation_san(info['pv'][:4])}")
+    out.append("(The real game position is unchanged.)")
+    return "\n".join(out)
+
+
+_SAN_TOKEN = re.compile(
+    r"\b(?:O-O-O|O-O|[NBRQK][a-h]?[1-8]?x?[a-h][1-8]|[a-h]x[a-h][1-8](?:=[NBRQ])?"
+    r"|[a-h][1-8](?:=[NBRQ])?)[+#]?(?=$|[\s,.!?;)])")
+
+
+def san_tokens(text: str) -> list[str]:
+    return _SAN_TOKEN.findall(text)
+
+
+def quiz_start(movetime_ms: int = 800) -> str:
+    """Set up a 'find the best move' exercise on the viewed position."""
+    board = _view_board()
+    sf = _sf()
+    if not sf or board.is_game_over():
+        return ""
+    with chess.engine.SimpleEngine.popen_uci(sf) as engine:
+        infos = engine.analyse(board, chess.engine.Limit(time=movetime_ms / 1000),
+                               multipv=3)
+    infos = infos if isinstance(infos, list) else [infos]
+    pov = board.turn
+    scores = [(e["pv"][0], e["score"].pov(pov).score(mate_score=10000))
+              for e in infos if e.get("pv")]
+    best_cp = scores[0][1]
+    ok = [m.uci() for m, cp in scores if best_cp - cp <= 30]
+    CTX["quiz"] = {"fen": board.fen(), "ok": ok, "best_cp": best_cp,
+                   "best_san": board.san(scores[0][0]),
+                   "best_line": board.variation_san(infos[0]["pv"][:5])}
+    return "White" if board.turn else "Black"
+
+
+def quiz_check(fen: str, move: chess.Move):
+    """Grade a move against the active exercise (None if no exercise here)."""
+    q = CTX.get("quiz")
+    if not q or q["fen"] != fen:
+        return None
+    CTX["quiz"] = None
+    board = chess.Board(fen)
+    san = board.san(move)
+    pov = board.turn
+    loss = 0
+    if move.uci() not in q["ok"] and _sf():
+        b2 = board.copy()
+        b2.push(move)
+        with chess.engine.SimpleEngine.popen_uci(_sf()) as engine:
+            info = engine.analyse(b2, chess.engine.Limit(time=0.5))
+        loss = max(0, q["best_cp"] - info["score"].pov(pov).score(mate_score=10000))
+    correct = move.uci() in q["ok"] or loss <= 30
+    res = {"correct": correct, "played": san, "best": q["best_san"],
+           "best_line": q["best_line"], "loss": round(loss / 100, 1),
+           "fen": fen}
+    CTX["last_quiz"] = res
+    return res
+
+
+_MOVE_REF = re.compile(
+    r"\bmove\s*(?:no\.?|number|#)?\s*(\d+)\b"
+    r"|\b(\d+)(?:st|nd|rd|th)\s+move\b"
+    r"|\b(\d+)\s*(\.\.\.|\.)\s*(?:[NBRQK]?[a-h]?[1-8]?x?[a-h][1-8]|O-O)", re.I)
+
+
+def move_ref(message: str):
+    """Parse 'explain move 18' / '18...Rd6' / 'black's 18th move'.
+
+    Returns (move_no, side) with side in {"w", "b", None}, or None.
+    """
+    m = _MOVE_REF.search(message)
+    if not m:
+        return None
+    n = int(m.group(1) or m.group(2) or m.group(3))
+    side = None
+    if m.group(4):
+        side = "b" if m.group(4) == "..." else "w"
+    elif re.search(r"\bblack\b", message, re.I):
+        side = "b"
+    elif re.search(r"\bwhite\b", message, re.I):
+        side = "w"
+    return n, side
+
+
+def _move_source():
+    return _active_game()
+
+
+def explain_plies(plies: list, movetime_ms: int = 300) -> str:
+    """Deterministic analysis of specific past half-moves (0-based indices).
+
+    For each: position before, what was played, eval before/after with a
+    verdict, the engine's preferred moves, the best continuation and facts.
+    """
+    g = _active_game()
+    if not g:
+        return "No game to explain — upload a PGN or play some moves first."
+    plies = [p for p in plies if 0 <= p < len(g["sans"])]
+    if not plies:
+        return "That move isn't in the game."
+    sf = _sf()
+    out = ["Move explanation (eval in pawns, + favors White):"]
+    engine = chess.engine.SimpleEngine.popen_uci(sf) if sf else None
+    try:
+        for p in plies:
+            before = chess.Board(g["fens"][p])
+            after = chess.Board(g["fens"][p + 1])
+            mover = "White" if before.turn == chess.WHITE else "Black"
+            num = before.fullmove_number
+            label = f"{num}. " if mover == "White" else f"{num}..."
+            out += ["", f"== {mover} played {label}{g['sans'][p]} ==",
+                    "Position BEFORE the move:", coach.board_vision(before),
+                    _placement(before)]
+            if engine:
+                info = engine.analyse(before, chess.engine.Limit(
+                    time=movetime_ms / 1000), multipv=3)
+                info = info if isinstance(info, list) else [info]
+                ev_b = _eval_one(before, engine, movetime_ms)
+                ev_a = _eval_one(after, engine, movetime_ms)
+                loss = (ev_b - ev_a) if mover == "White" else (ev_a - ev_b)
+                cls = ("BLUNDER" if loss >= 2 else "mistake" if loss >= 1
+                       else "inaccuracy" if loss >= 0.5 else "good/acceptable")
+                out.append(f"Eval before: {ev_b:+.1f}  after: {ev_a:+.1f}  "
+                           f"-> {cls} (cost {max(loss, 0):.1f} pawns for {mover})")
+                played_uci = before.parse_san(g["sans"][p])
+                prefs = [f"{before.variation_san(e['pv'][:5])} [{_fmt_score(e['score'])}]"
+                         + (" <- the move played" if e["pv"][0] == played_uci else "")
+                         for e in info if e.get("pv")]
+                out.append("Engine's top moves in that position:")
+                out += [f"  {i}. {l}" for i, l in enumerate(prefs, 1)]
+                rep = engine.analyse(after, chess.engine.Limit(
+                    time=movetime_ms / 1000))
+                if rep.get("pv"):
+                    out.append(f"Best continuation after it: "
+                               f"{after.variation_san(rep['pv'][:5])}")
+            if before.is_capture(before.parse_san(g["sans"][p])):
+                out.append("The move was a capture.")
+            if after.is_check():
+                out.append("The move gives check.")
+            out += ["Position AFTER the move:", coach.board_vision(after)]
+            out.append("Facts AFTER the move:")
+            out += [f"- {f}" for f in coach.gather_facts(after)]
+    finally:
+        if engine:
+            engine.quit()
+    # show the explained position on the board
+    if CTX.get("game") is g:
+        goto_ply.func(plies[-1] + 1)
+    else:
+        last = plies[-1] + 1
+        CTX["view"] = None if last >= len(g["sans"]) else last
+    return "\n".join(out)
+
+
+def explain_move(move_no: int, side=None, movetime_ms: int = 300) -> str:
+    """Explain full move N (both sides, or one side if given)."""
+    g = _active_game()
+    if not g:
+        return "No game to explain — upload a PGN or play some moves first."
+    total = (len(g["sans"]) + 1) // 2
+    if not 1 <= move_no <= total:
+        return f"The game only has {total} moves; move {move_no} doesn't exist."
+    plies = [p for p, s in ((2 * move_no - 2, "w"), (2 * move_no - 1, "b"))
+             if p < len(g["sans"]) and side in (None, s)]
+    if not plies:
+        return f"Black never played a move {move_no}."
+    return explain_plies(plies, movetime_ms)
 
 
 def _record_move(san: str) -> None:
-    """Append a played move to the session game record (for PGN export)."""
+    """Append a played move to the session game record (for PGN export).
+
+    Call AFTER pushing the move and updating CTX["fen"]; the position before
+    the move must be on top of CTX["stack"].
+    """
     if CTX["game"] is not None:
-        return  # browsing a loaded PGN — don't record
-    if CTX["played"] is None:
-        CTX["played"] = {"sans": [], "fens": [chess.STARTING_FEN],
-                         "headers": {"White": "White", "Black": "Black",
-                                     "Result": "*"}}
-    CTX["played"]["sans"].append(san)
-    CTX["played"]["fens"].append(CTX["fen"])
+        return  # exploring a loaded PGN — don't record
+    pre = CTX["stack"][-1] if CTX["stack"] else chess.STARTING_FEN
+    p = CTX["played"]
+    if p is None or not p["sans"] and p["fens"][-1] != pre:
+        hdr = (p or {}).get("headers") or {"White": "White", "Black": "Black",
+                                           "Result": "*"}
+        p = CTX["played"] = {"sans": [], "fens": [pre], "headers": hdr}
+    elif p["fens"][-1] != pre:
+        # moved from an earlier position of the game → branch from there
+        if pre in p["fens"]:
+            k = len(p["fens"]) - 1 - p["fens"][::-1].index(pre)
+            del p["sans"][k:]
+            del p["fens"][k + 1:]
+        else:
+            p["sans"], p["fens"] = [], [pre]
+        p["headers"]["Result"] = "*"
+    p["sans"].append(san)
+    p["fens"].append(CTX["fen"])
+    CTX["view"] = None
+
+
+def undo_plies(n: int = 1) -> int:
+    """Take back n half-moves, keeping the recorded game in sync."""
+    done = 0
+    for _ in range(n):
+        if not CTX["stack"]:
+            break
+        p = CTX.get("played")
+        if p and p["sans"] and p["fens"][-1] == CTX["fen"] and not CTX.get("game"):
+            p["sans"].pop()
+            p["fens"].pop()
+            p["headers"]["Result"] = "*"
+        CTX["fen"] = CTX["stack"].pop()
+        done += 1
+    if done:
+        CTX["ply"] = None
+        CTX["view"] = None
+        CTX["quiz"] = None
+    return done
 
 
 def export_pgn() -> str:
@@ -343,10 +856,13 @@ def game_snapshot() -> dict:
     g = CTX["game"]
     snap = {"fen": CTX["fen"], "ply": CTX["ply"], "manual": CTX["ply"] is None,
             "demo": CTX.pop("demo", None),
+            "level": CTX["level"],
             "agent_color": ("w" if CTX.get("agent_color") == chess.WHITE
                             else "b" if CTX.get("agent_color") == chess.BLACK
                             else None),
             "self_play": bool(CTX.get("self_play")),
+            "paused": bool(CTX.get("paused")),
+            "quiz": bool(CTX.get("quiz")),
             "game_over": chess.Board(CTX["fen"]).is_game_over()}
     if g:
         snap.update({"sans": g["sans"], "fens": g["fens"],
@@ -356,6 +872,10 @@ def game_snapshot() -> dict:
         p = CTX["played"]
         snap.update({"sans": p["sans"], "fens": p["fens"],
                      "headers": p["headers"]})
+        view = CTX.get("view")
+        if view is not None:
+            snap.update({"fen": p["fens"][view], "ply": view,
+                         "manual": False, "game_over": False})
     return snap
 
 
@@ -495,9 +1015,9 @@ def _move_swings(game: dict, evals: dict[int, float], first: int,
 
 def review_game(first_move: int, last_move: int, movetime_ms: int = 250) -> dict:
     """Structured game review for the API: evals per position + swings."""
-    g = CTX["game"]
+    g = _move_source()
     if not g:
-        return {"error": "No PGN game is loaded."}
+        return {"error": "No game is loaded or played yet."}
     total = (len(g["sans"]) + 1) // 2
     first = max(1, int(first_move))
     last = min(int(last_move) or total, total)
@@ -527,17 +1047,17 @@ def review_moves(first_move: int, last_move: int, movetime_ms: int = 400) -> str
     swing after each move — this surfaces blunders, mistakes, and inaccuracies.
     Example: review_moves(1, 15) reviews moves 1 through 15 for both sides.
     """
-    g = CTX["game"]
+    g = _move_source()
     if not g:
-        return "No PGN game is loaded."
+        return "No game is loaded or played yet."
     total = (len(g["sans"]) + 1) // 2
     first = max(1, int(first_move))
     last = min(int(last_move), total)
     if first > last:
         return f"Invalid range: game only has {total} full moves."
-    capped = last - first > 30
+    capped = last - first > 50
     if capped:
-        last = first + 30
+        last = first + 50
     lo, hi = 2 * (first - 1), min(2 * last, len(g["fens"]) - 1)
 
     try:
@@ -564,7 +1084,7 @@ def review_moves(first_move: int, last_move: int, movetime_ms: int = 400) -> str
     else:
         lines.append("No significant eval swings in this range.")
     if capped:
-        lines.append("(range capped at 30 moves)")
+        lines.append("(range capped at 50 moves)")
     return "\n".join(lines)
 
 
@@ -649,12 +1169,62 @@ def play_line(moves: str) -> str:
 
 @tool
 def undo_move() -> str:
-    """Undo the last move played with play_move (or manually on the board)."""
-    if not CTX["stack"]:
+    """Take back the last half-move (works for any move: played or demoed)."""
+    if not undo_plies(1):
         return "Nothing to undo."
-    CTX["fen"] = CTX["stack"].pop()
-    CTX["ply"] = None
     return f"Undone. FEN: {CTX['fen']}"
+
+
+@tool
+def show_line(moves: str = "") -> str:
+    """Demonstrate a line on the board WITHOUT changing the real game.
+
+    moves: optional space/comma-separated SAN or UCI ("Qh5+ Kf8 Qf7#").
+    With no argument, shows the engine's best line from the current position.
+    The board animates through the line, then returns to the real position —
+    NEVER use undo after this tool.
+    """
+    sans = [t for t in re.split(r"[\s,]+", moves.strip()) if t] or None
+    return demo_line(sans)
+
+
+@tool
+def check_threats() -> str:
+    """Analyze what the opponent threatens: their best ideas if given a move.
+
+    Reports checks/captures available and the opponent's most dangerous plan.
+    Use when the user asks about threats, dangers, or "what if I do nothing".
+    """
+    return threats()
+
+
+@tool
+def start_game(opening: str = "", color: str = "") -> str:
+    """Start a new game, optionally from a named opening.
+
+    opening: e.g. "sicilian dragon", "french", "ruy lopez" (from the opening
+    book). color: "white"/"black"/"selfplay" for agent self-play. This resets
+    the recorded game — always confirm the user wants a fresh game first.
+    """
+    c = color.strip().lower()
+    mode = "self" if c in ("selfplay", "self", "both") else ("vs" if c else "free")
+    return new_game(mode=mode,
+                    user_color="b" if c == "black" else "w",
+                    opening=opening.strip() or None)
+
+
+@tool
+def find_best_move() -> str:
+    """Turn the current position into a 'find the best move' exercise.
+
+    The next move the user plays on the board is graded against the engine's
+    best — use when they want to guess, be tested, or "what would you play".
+    """
+    side = quiz_start()
+    if not side:
+        return "Stockfish isn't available for the exercise."
+    return (f"Exercise set for {side}. Ask the user to play their move on the "
+            f"board; it will be graded automatically. DO NOT reveal the answer.")
 
 
 @tool
@@ -669,11 +1239,12 @@ def show_board() -> str:
     elif board.is_check():
         status.append("check")
     status.append(f"{ 'White' if board.turn else 'Black'} to move")
-    return str(board) + "\n" + " | ".join(status) + f"\nFEN: {board.fen()}"
+    return (coach.board_vision(board) + "\n" + " | ".join(status) + f"\nFEN: {board.fen()}")
 
 
 TOOLS = [analyze_position, load_pgn, set_fen, goto_ply, review_moves,
-         play_move, play_line, undo_move, show_board]
+         play_move, play_line, undo_move, show_line, check_threats,
+         start_game, find_best_move, show_board]
 
 
 # ---------------------------------------------------------------- graph
@@ -693,93 +1264,98 @@ def _placement(board: chess.Board) -> str:
 
 
 def _system_prompt() -> str:
-    g = CTX["game"]
+    g = _move_source()
     if g:
-        h = g["headers"]
+        h = g.get("headers", {})
         parts = []
-        for i, s in enumerate(g["sans"]):
+        for i, m in enumerate(g["sans"]):
             if i % 2 == 0:
-                parts.append(f"{i//2 + 1}.")
-            parts.append(s)
+                parts.append(f"{i // 2 + 1}.")
+            parts.append(m)
         movetext = " ".join(parts)
         if len(movetext) > 3000:
             movetext = movetext[:3000] + " …"
-        opening = g.get("opening") or "unknown"
+        viewing = _view_ply()
         last_txt = ""
-        ply = CTX.get("ply") or 0
-        if 0 < ply <= len(g["sans"]):
-            lcol = "White" if ply % 2 == 1 else "Black"
-            last_txt = (f"\nLast move: {lcol} played {g['sans'][ply-1]}.")
-        game_info = (f"{h.get('White','?')} vs {h.get('Black','?')} "
-                     f"({h.get('Result','?')}), {len(g['sans'])} half-moves.\n"
-                     f"Opening: {opening}\n"
-                     f"Moves: {movetext}\nViewing ply {CTX['ply']} of {len(g['fens'])-1}"
-                     f"{last_txt}")
+        if viewing is not None and 0 < viewing <= len(g["sans"]):
+            lcol = "White" if viewing % 2 == 1 else "Black"
+            last_txt = (f" Last move shown: {lcol} played {g['sans'][viewing - 1]}.")
+        game_info = (
+            f"{h.get('White', 'White')} vs {h.get('Black', 'Black')} "
+            f"({h.get('Result', '?')}), {len(g['sans'])} half-moves."
+            + (f"\nOpening: {g['opening']}" if g.get("opening") else "")
+            + f"\nMoves: {movetext}"
+            + f"\nUser is viewing ply {viewing} of {len(g['fens']) - 1}.{last_txt}")
     else:
-        game_info = "none loaded"
+        game_info = "none"
+    mode = ("self-play (engine plays both sides)"
+            if CTX.get("self_play") else
+            f"playing vs user — you are "
+            f"{'White' if CTX.get('agent_color') else 'Black'}"
+            if CTX.get("agent_color") is not None else "analysis/chat mode")
+    level = {"label": LEVEL_LABELS.get(CTX["level"], CTX["level"])}
+    quiz = ("\n- QUIZ ACTIVE: the user is about to play their guess on the "
+            "board. Do NOT reveal the best move." if CTX.get("quiz") else "")
     return f"""You are a friendly chess coach chatting with a club-level player.
-Everything runs locally: you have tools to analyze positions with Stockfish
-and to navigate a loaded PGN game.
+Everything runs locally: Stockfish does the math, you do the explaining.
 
 Current context:
-- Board FEN: {CTX['fen']}
-- Pieces on board:\n{_placement(_current_board())}
-- PGN game: {game_info}
+- Mode: {mode} | Opponent strength: {CTX['level']} ({level['label']})
+- Board the user sees (uppercase=White, lowercase=Black):
+{coach.board_vision(_view_board())}
+- Pieces on the board the user sees:
+{_placement(_view_board())}
+- Game: {game_info}{quiz}
+- Session: {_shared_memory() or '—'}
 
 Rules:
-- Use analyze_position before explaining an evaluation or why a move is good/bad.
-- PHRASE → TOOL mapping (follow exactly):
-    "analyze/review/study moves A to B" or "first N moves" → review_moves(A, B)
-    "what's the best move" / "explain this position" → analyze_position
-    "go to/before move N" → goto_ply
-    "set this position" → set_fen
-  When the user names a move range, you MUST call review_moves — do not
-  substitute analyze_position or goto_ply.
-- review_moves(first, last) uses full-move numbers for BOTH sides (1-15 covers
-  White's 1st through 15th moves including Black's replies). It is slower —
-  tell the user it may take a moment, then summarize the biggest swings.
-- The board automatically follows your goto_ply/load_pgn/set_fen calls, so
-  navigate as you explain — the user sees each position you mention.
-- When playing AGAINST the user, you are the side shown as agent_color.
-  Address the user as your OPPONENT: 'I played X'/'White played X' for
-  your moves, 'you' for theirs — never say 'your move' about your own.
-  On your turn the app moves your pieces for you (coach_move) — just
-  comment on the move. On the user's turn, encourage them; NEVER call
-  play_move/play_line for their side. If they ask you to move when it's
-  their turn, say it's their move.
-- You CAN move pieces to demonstrate: use play_move("Nf3") (SAN or UCI) for a
-  single move, or play_line("Nf3 Nxe5 Bxe5") to animate a whole variation —
-  the user watches the board move through every position. When showing a
-  line, play it, explain it, then undo every move you played (or set_fen
-  back to the original position) so the board returns to the real game.
-  NEVER leave the board sitting on a demonstration position when you finish.
-- The user can also move pieces manually at any time; their moves become the
-  current board position.
-- Only discuss moves that actually appear in the loaded game above (or in
-  tool results). NEVER invent moves, variations, or games — if the user asks
-  about moves not in the PGN, say so.
-- Explain using ONLY the tool results, the Pieces list above, and the
-  position. NEVER guess where pieces are — check the Pieces list first.
-  Never invent engine lines, evaluations, or piece locations.
-- Be HONEST, not flattering. If a move was bad, say so plainly and cite
-  the eval swing. No generic praise ("great move!", "solid choice!") —
-  every comment must reference concrete facts: material, eval, piece
-  activity, pawn structure, king safety, or a concrete threat.
-- If no game is loaded and the user asks about "the game", ask them to upload a PGN.
-- NEVER write tool calls, JSON, or code in your reply text — invoke tools
-  silently through the tool mechanism only.
-- NEVER paste FEN strings, UCI moves, ply numbers, or raw tool output into
-  your reply. Describe positions in plain language (e.g., "after Black's
-  5th move ...d6") — the user sees the board move, they don't need the data.
-- Write moves ONLY in SAN notation with spaces: "1. e4 e5 2. Nf3". NEVER
-  write UCI ("e2e4"), never merge move number and move ("1.e4"), never
-  concatenate moves ("e4e5").
-- When announcing or discussing a move, state the MOVE FIRST in SAN
-  (e.g. "12...Nf6"), THEN explain it — never bury the move inside prose.
-- Keep replies conversational and under ~200 words unless asked for depth.
-- When the user uploads a PGN via the UI, it is auto-loaded; use goto_ply to
-  revisit positions and analyze_position to explain them.
+- Ground every chess claim in tool data or the Pieces list — never guess
+  piece locations, evals, or engine lines.
+- "analyze/review moves A to B", "first N moves" -> review_moves(A, B)
+- "explain this position", "best move", "what should I play" -> analyze_position
+- "go to/before move N" -> goto_ply ; "load this position/FEN" -> set_fen
+- "show me", "what happens if", "how does this line go" -> show_line
+- "what is my opponent threatening", "dangers", "what if I pass" -> check_threats
+- "start a new game", "play the French", "you be white" -> start_game
+- "test me", "guess the move", "what would you play" -> find_best_move
+- Be HONEST, not flattering. Bad moves get called bad, with the eval swing.
+  No generic praise — cite concrete facts: material, eval, piece activity,
+  pawn structure, king safety, a concrete threat.
+- Only discuss moves in the game above or tool results. Never invent games.
+- When playing AGAINST the user: your moves are made for you (coach_move);
+  just comment. It's the user's move -> encourage them, never play it.
+- Use show_line (not play_line) to demo variations: it animates the line and
+  restores the board automatically — never undo after it.
+- NEVER write tool calls, JSON, or code in your reply text.
+- NEVER paste FEN/UCI/ply numbers/raw tool output. Plain language only.
+- Moves in SAN with spaces: "1. e4 e5 2. Nf3". Never UCI, never "1.e4".
+- Move FIRST in SAN, THEN the explanation.
+- Keep replies under ~150 words unless asked for depth.
 """
+
+
+def _shared_memory() -> str:
+    """Compact rolling context injected with each user turn so short
+    conversation windows don't lose the thread."""
+    mem = []
+    g = _move_source()
+    if g and g["sans"]:
+        tail = g["sans"][-6:]
+        start_num = (len(g["sans"]) - len(tail)) // 2 + 1
+        moves = " ".join(
+            (f"{start_num + i // 2}. " if (len(g['sans']) - len(tail) + i) % 2 == 0
+             else "") + m for i, m in enumerate(tail))
+        mem.append(f"recent moves: …{moves}")
+    if CTX.get("self_play"):
+        mem.append("self-play in progress")
+    elif CTX.get("agent_color") is not None:
+        mem.append(f"coach is {'White' if CTX['agent_color'] else 'Black'} "
+                   f"at {CTX['level']} level")
+    if CTX.get("last_quiz"):
+        q = CTX["last_quiz"]
+        mem.append(f"last quiz: user played {q['played']} — "
+                   f"{'correct' if q['correct'] else f'best was {q['best']}'}")
+    return " | ".join(mem)
 
 
 def _should_continue(state: CoachState) -> str:
@@ -815,8 +1391,21 @@ def _extract_tool_call(text: str):
 _ACTIVE_LLM = None
 
 
+def _trim_messages(msgs: list, limit: int = 40) -> list:
+    """Keep only the tail of the history so long self-play/PGN sessions
+    don't blow the context window. Never splits a tool-call group."""
+    if len(msgs) <= limit:
+        return msgs
+    keep = list(msgs[-limit:])
+    while keep and (isinstance(keep[0], ToolMessage)
+                    or (isinstance(keep[0], AIMessage)
+                        and getattr(keep[0], "tool_calls", None))):
+        keep.pop(0)
+    return keep
+
+
 async def _agent_node(state: CoachState) -> dict:
-    msgs = [SystemMessage(_system_prompt())] + state["messages"]
+    msgs = [SystemMessage(_system_prompt())] + _trim_messages(state["messages"])
     result = None
     async for chunk in _ACTIVE_LLM.astream(msgs):
         result = chunk if result is None else result + chunk
@@ -905,7 +1494,7 @@ _REVIEW_WORDS = re.compile(
 
 def _range_match(message: str):
     """Return (first_move, last_move) if the message asks to review a range."""
-    g = CTX["game"]
+    g = _move_source()
     total = (len(g["sans"]) + 1) // 2 if g else 0
 
     def clamp(n):
@@ -972,6 +1561,10 @@ def reset_conversation(hard: bool = False) -> None:
     CTX["last_user_move"] = None
     CTX["game"] = None      # unload PGN so old games aren't "remembered"
     CTX["ply"] = None
+    CTX["view"] = None
+    CTX["quiz"] = None
+    CTX["last_quiz"] = None
+    CTX["paused"] = False
     CTX["stack"] = []
     CTX["demo"] = None
     CTX["played"] = None
